@@ -1,0 +1,161 @@
+namespace piamp.client
+
+pub fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;") }
+
+pub fn icon(name: str) -> str { "<svg class=\"icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><use href=\"/icons.svg#$name\"></use></svg>" }
+
+priv struct Node { tag: str = "div", attrs: str = "", prefix: str = "", suffix: str = "", raw: bool = false }
+
+// Blood UI owns the declaration tree and typed actions. This adapter projects it to
+// semantic DOM nodes so the existing CSS, text selection and native touch controls remain.
+priv struct Page { v: ui.View<u32>, nodes: Vec<Node> = [] }
+
+priv fn Page.group(mut p: Page, key: str, attrs: str, body: (mut Page) -> ()) {
+    p.nodes.push(Node { attrs: attrs.clone() })
+    let g = p.v.open_col(key, ui.Box {})
+    defer p.v.end(move g)
+    body(mut p)
+}
+
+priv fn Page.raw(mut p: Page, html: str) {
+    p.nodes.push(Node { prefix: html.clone(), raw: true })
+    p.v.label("")
+}
+
+priv fn Page.button(mut p: Page, text: str, msg: u32, attrs: str = "", prefix: str = "", suffix: str = "") {
+    p.nodes.push(Node { tag: "button", attrs: attrs.clone(), prefix: prefix.clone(), suffix: suffix.clone() })
+    p.v.action(text, msg)
+}
+
+priv fn project(p: Page, i: u64, mut html: str) {
+    let decl = p.v.decl
+    let node = p.nodes[i]
+    if node.raw { html.push(node.prefix); return }
+    let at = decl.text_at[i].to_u64()
+    let len = decl.text_len[i].to_u64()
+    let label = escape(std.text.from_utf8_slice(decl.bytes.view_of()[at..at+len]) ?? "")
+    let tag = node.tag
+    let attrs = node.attrs.clone()
+    if decl.msg[i] is .Some(index) {
+        let msg = p.v.msgs[index.to_u64()]
+        attrs.push(" type=\"button\" data-msg=\"$msg\"")
+    }
+    html.push("<$tag $attrs>${node.prefix}$label")
+    let j = i+1
+    while j < decl.end[i].to_u64() {
+        project(p, j, mut html)
+        j = decl.end[j].to_u64()
+    }
+    html.push("${node.suffix}</$tag>")
+}
+
+priv fn card(mut p: Page, e: piamp.Entry, i: u64, style: str) {
+    let path = escape(e.path)
+    let name = escape(e.name)
+    let title = e.name.clone()
+    let artist = ""
+    if std.text.lower(e.path).starts_with("albums/") && (try e.name.find(" - ")) is .Ok(split) && split > 0 && split+3 < e.name.len() {
+        title = e.name[split+3..e.name.len()].trim()
+        artist = e.name[0..split].trim()
+    }
+    let caption = if artist.is_empty() { "<span class=\"folder-name\">${escape(title)}</span>" }
+        else { "<span class=\"folder-name split-album-name\"><span class=\"album-title\">${escape(title)}</span><span class=\"album-artist\">${escape(artist)}</span></span>" }
+    let image = escape(piamp.url("cover", e.path))
+    p.group("folder-$i", "class=\"folder-card\" data-key=\"folder:$path\" data-tone=\"${i%4}\" style=\"$style\"") { mut p =>
+        p.button("", (100000+i).to_u32(), "class=\"folder-open\" aria-label=\"Open $name\" title=\"$name\"",
+            caption)
+        p.group("cover-$i", "class=\"folder-cover\" data-key=\"cover\"") { mut p =>
+            p.raw("<div class=\"folder-art\"><span class=\"folder-symbol\">${icon("disc-3")}</span><img alt=\"\" loading=\"lazy\" decoding=\"async\" src=\"$image\"></div>")
+            p.button("", (500000+i).to_u32(), "class=\"album-play\" aria-label=\"Play $name\" title=\"Play $name\"", icon("play"))
+        }
+    }
+}
+
+// Use only filenames and folder labels here. Scrolling must never fetch per-file tags.
+priv fn row(mut p: Page, e: piamp.Entry, i: u64, number: u64, simple: bool, style: str, selected: bool) {
+    let path = escape(e.path)
+    let name = escape(e.name)
+    let cls = if simple { "track-row simple-track" } else { "track-row" }
+    let stripe = if number%2 == 0 { " stripe" } else { "" }
+    let active = if selected { " current" } else { "" }
+    let title = piamp.label(e.name)
+    let index = if !simple && number < 10 { "0$number" } else { "$number" }
+    let meter = "<span class=\"track-number\"><span>$index</span><span class=\"equalizer\" aria-hidden=\"true\"><i></i><i></i><i></i><i></i></span></span>"
+    p.group("row-$i", "class=\"$cls$stripe$active\" role=\"listitem\" data-key=\"row:$i:$path\" data-path=\"$path\" style=\"$style\"") { mut p =>
+        p.button(title, (200000+i).to_u32(), "class=\"track-title\" title=\"$name\" aria-label=\"Play $name\"", "$meter<span class=\"track-name\">", "</span>")
+    }
+}
+
+@derive(Eq)
+pub struct ViewWindow {
+    width: u64, height: u64, columns: u64, card_width: u64, card_height: u64
+    grid_height: u64, row_height: u64, folder_first: u64, folder_end: u64
+    track_first: u64, track_end: u64
+}
+
+// Publish a new declaration only when the visible window or its geometry changes.
+// Fractional-row scrolling stays entirely in the browser compositor.
+pub fn view_window(s: State) -> ViewWindow {
+    let width = std.num.max<u64>(120, s.width)
+    let gap: u64 = if s.mobile { 13 } else { 16 }
+    let columns = std.num.max<u64>(1, (width+gap)/if s.mobile { 145 } else { 174 })
+    let card_width = (width-(columns-1)*gap)/columns
+    let card_height = card_width+if s.mobile { 62 } else { 66 }
+    let grid_rows = (s.folders.len()+columns-1)/columns
+    let grid_height = grid_rows*card_height
+    let row_height: u64 = if s.mobile { if album(s) { 45 } else { 46 } }
+        else if !album(s) { 46 } else if s.coarse { 44 } else { 35 }
+    let offset = if s.offset > grid_height { s.offset-grid_height } else { 0 }
+    let folder_first = if s.offset/card_height > 2 { s.offset/card_height-2 } else { 0 }
+    let folder_end = std.num.min<u64>(grid_rows, (s.offset+s.height)/card_height+3)
+    let track_first = if offset/row_height > 5 { offset/row_height-5 } else { 0 }
+    let track_end = std.num.min<u64>(s.tracks.len(), (offset+s.height)/row_height+6)
+    ViewWindow {
+        width, height: s.height, columns, card_width, card_height, grid_height, row_height
+        folder_first: std.num.min<u64>(s.folders.len(), folder_first*columns)
+        folder_end: std.num.min<u64>(s.folders.len(), folder_end*columns)
+        track_first: std.num.min<u64>(track_first, s.tracks.len())
+        track_end
+    }
+}
+
+pub fn render(s: State) -> str {
+    let list = entries(s)
+    let simple = album(s)
+    let current_path = if current(s) is .Some(e) { e.path.clone() } else { "" }
+    let window = view_window(s)
+    let page = Page { v: ui.View.new<u32>(256, window.width.to_f32(), s.height.to_f32()) }
+    page.group("content-root", "class=\"wasm-content\" data-key=\"root\"") { mut page =>
+        if s.folders.is_empty() && s.tracks.is_empty() { page.raw("<div class=\"empty-state\"><strong>${if !s.query.is_empty() { "No matches" } else { "No music here yet" }}</strong></div>") }
+        if !s.folders.is_empty() {
+            page.group("folders", "class=\"folder-grid virtual-folders\" data-key=\"folders\" style=\"height:${window.grid_height}px\"") { mut page =>
+                for position in window.folder_first..window.folder_end {
+                    let i = s.folders[position]
+                    let x = (position%window.columns)*(window.card_width+if s.mobile { 13 } else { 16 })
+                    let y = (position/window.columns)*window.card_height
+                    card(mut page, list[i], i, "position:absolute;left:${x}px;top:${y}px;width:${window.card_width}px")
+                }
+            }
+        }
+        if !s.tracks.is_empty() {
+            page.group("tracks", if simple { "class=\"album-detail\" data-key=\"album-detail\"" } else { "data-key=\"tracks\"" }) { mut page =>
+                if !simple {
+                    page.raw("<div class=\"table-head\" aria-hidden=\"true\"><span>#</span><span>Filename</span></div>")
+                }
+                let geometry = if simple { "style=\"height:${s.tracks.len()*window.row_height}px;position:relative\"" }
+                    else { "data-first=\"${window.track_first}\" data-size=\"${window.row_height}\" data-count=\"${s.tracks.len()}\"" }
+                page.group("rows", "class=\"tracks-section\" role=\"list\" aria-label=\"Songs\" data-key=\"rows\" $geometry") { mut page =>
+                    for pos in window.track_first..window.track_end {
+                        let i = s.tracks[pos]
+                        let style = if simple { "position:absolute;left:0;right:0;top:${pos*window.row_height}px;height:${window.row_height}px" } else { "" }
+                        row(mut page, list[i], i, pos+1, simple, style, list[i].path == current_path)
+                    }
+                }
+            }
+        }
+    }
+    page.v.finish_build()
+    let html = ""
+    project(page, 0, mut html)
+    html
+}

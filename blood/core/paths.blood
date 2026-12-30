@@ -1,0 +1,76 @@
+namespace piamp
+
+pub fn collection(name: str) -> bool {
+    let lower = std.text.lower(name)
+    lower == "albums" || lower == "singles"
+}
+
+// Validate decoded paths before joining them to the root. Deny all links on the server.
+pub fn valid_path(path: str) -> bool {
+    if path.is_empty() { return true }
+    if path.starts_with("/") || path.contains("\\") { return false }
+    let parts = path.split("/")
+    if !collection(parts[0]) { return false }
+    for part in parts {
+        if part.is_empty() || part.starts_with(".") { return false }
+        for c in part.chars() { if c < 32 || c == 127 { return false } }
+    }
+    true
+}
+
+pub fn extension(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() < 2 { "" } else { std.text.lower(parts[parts.len()-1]) }
+}
+
+pub fn is_audio(name: str) -> bool {
+    let ext = extension(name)
+    for candidate in ["mp3", "flac", "ogg", "opus", "m4a", "aac", "wav", "aif", "aiff", "wma", "alac", "mp2"] { if ext == candidate { return true } }
+    false
+}
+
+pub fn parent(path: str) -> str { std.path.parent(path) ?? "" }
+
+pub fn label(name: str) -> str {
+    let ext = extension(name)
+    if ext.is_empty() { name.clone() } else { name[0..name.len()-ext.len()-1].clone() }
+}
+
+pub fn natural_cmp(a: str, b: str) -> Ordering {
+    let aa = std.text.lower(a)
+    let bb = std.text.lower(b)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < aa.len() && j < bb.len() {
+        let x = aa.byte(i)
+        let y = bb.byte(j)
+        if x >= '0' && x <= '9' && y >= '0' && y <= '9' {
+            let ai = i
+            let bj = j
+            while i < aa.len() && aa.byte(i) >= '0' && aa.byte(i) <= '9' { i += 1 }
+            while j < bb.len() && bb.byte(j) >= '0' && bb.byte(j) <= '9' { j += 1 }
+            let az = ai
+            let bz = bj
+            while az+1 < i && aa.byte(az) == '0' { az += 1 }
+            while bz+1 < j && bb.byte(bz) == '0' { bz += 1 }
+            if i-az < j-bz { return .Less }
+            if i-az > j-bz { return .Greater }
+            for k in 0..i-az {
+                if aa.byte(az+k) < bb.byte(bz+k) { return .Less }
+                if aa.byte(az+k) > bb.byte(bz+k) { return .Greater }
+            }
+        } else {
+            if x < y { return .Less }
+            if x > y { return .Greater }
+            i += 1
+            j += 1
+        }
+    }
+    if i < aa.len() { .Greater } else if j < bb.len() { .Less } else { .Equal }
+}
+
+pub fn url(endpoint: str, path: str) -> str {
+    let out = "/api/$endpoint?path="
+    std.url.encode_component(mut out, path)
+    out
+}

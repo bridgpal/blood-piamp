@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#191d1e">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="PiAmp">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="PiAmp — your files, your music. A folder-first music player.">
+  <title>PiAmp · Your files. Your music.</title>
+  <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="/site.webmanifest">
+  <link rel="stylesheet" href="/wasm.css">
+  <script src="/visualizer.js" defer></script>
+  <script src="/media-session.js" defer></script>
+  <script src="/library-cache.js" defer></script>
+  <script src="/host.js" defer></script>
+</head>
+<body>
+  <main id="workspace">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="PiAmp collection"><svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="17"/><path d="M21 3 8 20h9l-3 13 14-18h-9Z"/></svg>PiAmp</a>
+      <div class="search-tools" role="search">
+        <button id="cancel-search" aria-label="Close search"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#arrow-left"></use></svg></button>
+        <div class="search-box"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#search"></use></svg><input id="search" type="search" autocomplete="off" aria-label="Find in this folder" placeholder="Find in this folder…" enterkeyhint="search">
+          <button id="clear-search" aria-label="Clear search" hidden><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
+        </div>
+      </div>
+      <h2>Library</h2>
+      <nav id="collection-nav" aria-label="Music folders">
+        <button class="nav-item" data-path="Albums"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#disc-3"></use></svg>Albums</button>
+        <button class="nav-item" data-path="Singles"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#music"></use></svg>Singles</button>
+      </nav>
+      <button id="open-search" aria-label="Search this folder" aria-expanded="false" aria-controls="search"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#search"></use></svg></button>
+      <span id="search-count" role="status"></span>
+      <section id="recent" hidden><h2>Recent albums</h2><div id="recent-list"></div></section>
+      <button id="go-playing" aria-expanded="false" disabled><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#disc-3"></use></svg>Now playing</button>
+    </aside>
+    <section class="library" aria-labelledby="library-title">
+      <header class="mast">
+        <canvas id="spectrum" aria-hidden="true"></canvas>
+        <button id="album-back" hidden aria-label="Back"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#chevron-left"></use></svg></button>
+        <button id="sleeve" class="album-sleeve" hidden data-command="play_all" aria-label="Play album"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#disc-3"></use></svg><img id="album-image" alt="" hidden decoding="async"></button>
+        <div class="headline">
+          <div class="kicker" hidden>Album</div>
+          <h1 id="library-title">Your music</h1>
+          <div class="by"><span id="artist"></span><span id="track-count"></span></div>
+          <div class="actions">
+            <button id="play-folder" aria-label="Play all" title="Play all" hidden><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#play"></use></svg>Play all</button>
+            <button id="album-shuffle" hidden aria-label="Shuffle" title="Shuffle" aria-pressed="false" data-command="shuffle"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#shuffle"></use></svg></button>
+          </div>
+        </div>
+        <button id="viz-switch" title="Background visualizer" aria-label="Background visualizer" aria-pressed="true"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 10v4m4-9v14m5-17v20m5-15v10m4-7v4"/></svg></button>
+      </header>
+      <div id="message" role="status" hidden></div>
+      <section id="content" tabindex="0" aria-label="Music library"><div class="loading">Opening your collection…</div></section>
+    </section>
+  </main>
+  <section class="player-window" aria-label="Music player">
+    <div class="expanded-top"><button id="collapse" aria-label="Close player"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#chevron-left"></use></svg></button>Now playing</div>
+    <div class="feature"><div id="playing-sleeve" hidden><img alt="" id="large-image"></div></div>
+    <div class="transport" aria-label="Playback controls">
+      <button id="shuffle" class="mode-button" aria-label="Shuffle" aria-pressed="false" title="Shuffle"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="/icons.svg#shuffle"></use></svg></button>
+      <button id="previous" class="icon-button" aria-label="Previous track" title="Previous track (J)"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="/icons.svg#skip-back"></use></svg></button>
+      <button id="play-toggle" class="play-button" data-playing="false" aria-label="Play" title="Play / pause (Space)"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="play-glyph"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" /></g><g class="pause-glyph"><rect x="14" y="3" width="5" height="18" rx="1" /><rect x="5" y="3" width="5" height="18" rx="1" /></g></svg></button>
+      <button id="next" class="icon-button" aria-label="Next track" title="Next track (K)"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="/icons.svg#skip-forward"></use></svg></button>
+      <button id="repeat" class="mode-button" aria-label="Repeat" aria-pressed="false" title="Repeat"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="/icons.svg#repeat"></use></svg></button>
+    </div>
+    <div class="readout">
+      <div class="now-playing">
+        <button id="expand" aria-label="Open Now playing" aria-describedby="now-title now-subtitle" aria-expanded="false" disabled>
+          <span id="now-art" hidden></span>
+          <span class="track-display"><span id="now-title">Welcome to PiAmp</span><span id="now-subtitle"></span></span>
+          <span class="expand-cue" aria-hidden="true"><span>Now playing</span><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 15 7-7 7 7"/></svg></span>
+        </button>
+      </div>
+      <button id="show-track" data-command="show_playing">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#disc-3"></use></svg>
+        <span id="track-destination"></span>
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/icons.svg#chevron-right"></use></svg>
+      </button>
+      <canvas id="player-spectrum" aria-hidden="true"></canvas>
+      <div class="progress-row">
+        <span id="elapsed" class="time">0:00</span>
+        <input id="seek" class="seek" aria-label="Playback position" type="range" min="0" max="100" value="0" step="0.1" disabled>
+        <span id="duration" class="time">0:00</span>
+      </div>
+    </div>
+    <div class="player-right">
+      <div class="volume-row">
+        <button id="mute" class="mute" aria-label="Mute" aria-pressed="false" title="Mute"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><use href="/icons.svg#volume-2"></use></svg></button>
+        <input id="volume" type="range" min="0" max="100" value="75" aria-label="Volume">
+      </div>
+    </div>
+  </section>
+  <div id="toast" hidden role="status"></div>
+  <audio id="audio" preload="none"></audio>
+</body>
+</html>

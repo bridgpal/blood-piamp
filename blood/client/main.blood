@@ -1,0 +1,362 @@
+namespace piamp.client
+
+@derive(std.Json)
+pub struct Event {
+    kind: str
+    text: str = ""
+    value: u64 = 0
+    token: u64 = 0
+    offset: u64 = 0
+    height: u64 = 600
+    width: u64 = 800
+    mobile: bool = false
+    coarse: bool = false
+    library: Option<piamp.Library> = .None
+    shuffle: bool = false
+    repeat: bool = false
+}
+
+@derive(std.Json)
+pub struct Reply {
+    html: Option<str> = .None
+    path: str = ""
+    title: str = "Your music"
+    parent: str = ""
+    album: bool = false
+    listed: bool = false
+    folders: u64 = 0
+    tracks: u64 = 0
+    query: str = ""
+    selected: str = ""
+    scroll: Option<u64> = .None
+    load: Option<str> = .None
+    load_play: Option<str> = .None
+    play_token: u64 = 0
+    token: u64 = 0
+    playback: Option<piamp.Entry> = .None
+    control: str = ""
+    shuffle: bool = false
+    repeat: bool = false
+    notice: str = ""
+    reveal: bool = false
+}
+
+pub struct SavedView { query: str, offset: u64 }
+
+pub struct State {
+    library: Option<piamp.Library> = .None
+    path: str = ""
+    query: str = ""
+    // Build the two display orders once per listing or search, never while scrolling.
+    folders: Vec<u64> = []
+    tracks: Vec<u64> = []
+    window: Option<ViewWindow> = .None
+    playlist: Vec<piamp.Entry> = []
+    index: i64 = -1
+    single: bool = false
+    visited: Set<u64> = Set.new()
+    shuffle: bool = false
+    repeat: bool = false
+    history: Vec<u64> = []
+    navigation: u64 = 0
+    choice: u64 = 0
+    offset: u64 = 0
+    width: u64 = 800
+    height: u64 = 600
+    mobile: bool = false
+    coarse: bool = false
+    views: Map<str, SavedView> = Map.new()
+    reveal_pending: bool = false
+    pending: str = ""
+}
+
+pub fn current(s: State) -> Option<piamp.Entry> {
+    if s.index < 0 || s.index.to_u64() >= s.playlist.len() { .None } else { .Some(s.playlist[s.index.to_u64()].clone()) }
+}
+
+pub fn entries(s: State) -> [piamp.Entry] from { s } {
+    if s.library is .Some(lib) { lib.entries.view_of() }
+    else { s.playlist.view_of()[0..0] }
+}
+
+pub fn filter(mut s: State) {
+    let query = std.text.lower(s.query.trim())
+    let list = entries(s)
+    let folders: Vec<u64> = []
+    let tracks: Vec<u64> = []
+    for i in 0..list.len() {
+        if query.is_empty() || std.text.lower(list[i].name).contains(query) {
+            if list[i].kind == "folder" { folders.push(i) } else { tracks.push(i) }
+        }
+    }
+    s.folders = move folders
+    s.tracks = move tracks
+}
+
+pub fn album(s: State) -> bool { std.text.lower(s.path).starts_with("albums/") }
+
+priv fn remember(mut s: State) {
+    if s.library.is_none() { return }
+    let key = s.path.clone()
+    let _ = s.views.shift_remove(key)
+    if s.views.len() >= 64 && !s.views.contains(key) {
+        let first = s.views.keys_view()[0].clone()
+        let _ = s.views.shift_remove(first)
+    }
+    s.views.insert(key, SavedView { query: s.query.clone(), offset: s.offset })
+}
+
+priv fn restore(mut s: State) {
+    let key = s.path.clone()
+    s.query = ""
+    s.offset = 0
+    if s.views.get_view(key) is .Some(v) {
+        s.query = v.query.clone()
+        s.offset = v.offset
+    }
+}
+
+priv fn select(mut s: State, index: u64, mut r: Reply) {
+    if index >= s.playlist.len() { return }
+    s.index = index.to_i64()
+    r.playback = .Some(s.playlist[index].clone())
+    r.control = "play"
+    let _ = s.visited.insert(index)
+    s.choice += 1
+}
+
+priv fn navigate(mut s: State, path: str, mut r: Reply) {
+    if !piamp.valid_path(path) { return }
+    remember(mut s)
+    s.reveal_pending = false
+    s.choice += 1
+    s.path = path.clone()
+    s.library = .None
+    s.navigation += 1
+    restore(mut s)
+    s.tracks.clear()
+    s.folders.clear()
+    r.load = .Some(path.clone())
+    r.token = s.navigation
+    r.html = .Some("<div class=\"loading\">Opening folder…</div>")
+    r.scroll = .Some(s.offset)
+}
+
+// Playback keeps its own in-memory order while the user browses other folders.
+priv fn begin_playback(mut s: State, move items: Vec<piamp.Entry>, index: u64, mut r: Reply, single: bool = false) {
+    if index >= items.len() { return }
+    s.playlist = move items
+    s.single = single
+    s.history.clear()
+    s.visited.clear()
+    select(mut s, index, mut r)
+}
+
+priv fn sequence(mut s: State, chosen: u64, mut r: Reply, force_folder: bool = false) {
+    let list = entries(s)
+    if chosen >= list.len() || list[chosen].kind != "track" { return }
+    if !force_folder && std.text.lower(list[chosen].path).starts_with("singles/") {
+        let item = list[chosen].clone()
+        begin_playback(mut s, [item], 0, mut r, true)
+        return
+    }
+    let items: Vec<piamp.Entry> = []
+    let index: u64 = 0
+    // Searching an album changes the visible rows, never its playback order.
+    if album(s) {
+        for i in 0..list.len() {
+            if list[i].kind != "track" { continue }
+            if i == chosen { index = items.len() }
+            items.push(list[i].clone())
+        }
+    } else {
+        for i in s.tracks { items.push(list[i].clone()) }
+    }
+    begin_playback(mut s, move items, index, mut r)
+}
+
+pub fn update(mut s: State, e: Event) -> Reply {
+    let r = Reply {}
+    let redraw = false
+    s.width = std.num.clamp<u64>(e.width, 120, 10000)
+    s.height = std.num.clamp<u64>(e.height, 100, 10000)
+    s.mobile = e.mobile
+    s.coarse = e.coarse
+    if e.kind != "library" { s.offset = e.offset }
+    match e.kind {
+        "init" => {
+            s.shuffle = e.shuffle
+            s.repeat = e.repeat
+            navigate(mut s, "", mut r)
+        },
+        "navigate" => navigate(mut s, e.text, mut r),
+        "library" => {
+            if e.token == s.navigation && e.library is .Some(lib) && lib.path == s.path {
+                s.library = .Some(lib.clone())
+                filter(mut s)
+                redraw = true
+                r.scroll = .Some(s.offset)
+                if s.reveal_pending { s.reveal_pending = false; r.reveal = true }
+            }
+        },
+        "search" => {
+            s.query = e.text.clone()
+            s.offset = 0
+            filter(mut s)
+            redraw = true
+            r.scroll = .Some(0)
+        },
+        "viewport" => {
+            let next = view_window(s)
+            redraw = if s.window is .Some(old) { old != next } else { true }
+        },
+        "message" => {
+            let code = e.value/100000
+            let i = e.value%100000
+            let list = entries(s)
+            if i < list.len() {
+                let entry = list[i].clone()
+                match code {
+                    1 => navigate(mut s, entry.path, mut r),
+                    2 => sequence(mut s, i, mut r),
+                    5 => {
+                        navigate(mut s, entry.path, mut r)
+                        r.load_play = .Some(entry.path.clone())
+                        r.play_token = s.choice
+                    },
+                    _ => (),
+                }
+            }
+        },
+        "folder_play" => {
+            if e.token == s.choice && e.library is .Some(lib) {
+                let items: Vec<piamp.Entry> = []
+                for entry in lib.entries { if entry.kind == "track" { items.push(entry.clone()) } }
+                if items.is_empty() { r.notice = "No audio files directly in this folder." }
+                else { begin_playback(mut s, move items, 0, mut r) }
+            }
+        },
+        "play_all" => {
+            if !s.tracks.is_empty() { let first = s.tracks[0]; sequence(mut s, first, mut r, true) }
+        },
+        "next" | "ended" => {
+            if !s.playlist.is_empty() && s.index >= 0 {
+                if s.single {
+                    if e.kind == "ended" && s.repeat { select(mut s, 0, mut r) }
+                    else if e.kind == "ended" { r.control = "stop" }
+                } else {
+                    let next = s.index.to_u64()+1
+                    let stopped = false
+                    if s.shuffle && s.playlist.len() > 1 {
+                        let candidates: Vec<u64> = []
+                        for i in 0..s.playlist.len() { if i != s.index.to_u64() && !s.visited.contains(i) { candidates.push(i) } }
+                        if candidates.is_empty() {
+                            if e.kind == "ended" && !s.repeat { stopped = true }
+                            else {
+                                s.visited.clear()
+                                let _ = s.visited.insert(s.index.to_u64())
+                                for i in 0..s.playlist.len() { if i != s.index.to_u64() { candidates.push(i) } }
+                            }
+                        }
+                        if !stopped {
+                            s.history.push(s.index.to_u64())
+                            if s.history.len() > 2000 { let _ = s.history.try_remove(0) }
+                            next = candidates[e.value%candidates.len()]
+                        }
+                    }
+                    if next >= s.playlist.len() {
+                        if s.repeat || e.kind == "next" { next = 0 } else { stopped = true }
+                    }
+                    if stopped { r.control = "stop" } else { select(mut s, next, mut r) }
+                }
+            }
+        },
+        "reveal" => {
+            if current(s) is .Some(entry) {
+                let list = entries(s)
+                for pos in 0..s.tracks.len() {
+                    let i = s.tracks[pos]
+                    if list[i].path == entry.path {
+                        let window = view_window(s)
+                        s.offset = window.grid_height + pos * window.row_height
+                        r.scroll = .Some(s.offset)
+                        redraw = true
+                        break
+                    }
+                }
+            }
+        },
+        "previous" => {
+            if !s.single && !s.playlist.is_empty() && s.index >= 0 {
+                let i = if s.shuffle && !s.history.is_empty() { s.history.pop() ?? 0 }
+                    else if s.index > 0 { s.index.to_u64()-1 }
+                    else { 0 }
+                select(mut s, i, mut r)
+            }
+        },
+        "toggle" => {
+            if current(s).is_some() { r.control = "toggle" }
+            else if !s.tracks.is_empty() { let first = s.tracks[0]; sequence(mut s, first, mut r) }
+        },
+        "shuffle" => {
+            s.shuffle = !s.shuffle
+            s.visited.clear()
+            s.history.clear()
+            if s.index >= 0 { let _ = s.visited.insert(s.index.to_u64()) }
+        },
+        "repeat" => s.repeat = !s.repeat,
+        "show_playing" => {
+            if current(s) is .Some(entry) {
+                navigate(mut s, piamp.parent(entry.path), mut r)
+                s.query = ""
+                s.offset = 0
+                s.reveal_pending = true
+            }
+        },
+        _ => (),
+    }
+    // Until a listing arrives, keep the loading or retry view across resizes.
+    r.listed = s.library.is_some()
+    if redraw && r.listed {
+        r.html = .Some(render(s))
+        s.window = .Some(view_window(s))
+    }
+    r.path = s.path.clone()
+    r.title = if s.library is .Some(lib) { lib.name.clone() } else { s.path.clone() }
+    r.parent = piamp.parent(s.path)
+    r.album = album(s)
+    r.tracks = s.tracks.len()
+    r.folders = s.folders.len()
+    r.query = s.query.clone()
+    r.shuffle = s.shuffle
+    r.repeat = s.repeat
+    if current(s) is .Some(entry) { r.selected = entry.path.clone() }
+    r
+}
+
+@export("piamp_open")
+pub fn open() -> u64 { std.hot.box_new<State>(State {}) }
+
+@export("piamp_close")
+pub fn close(handle: u64) { std.hot.box_drop<State>(handle) }
+
+@export("piamp_event")
+pub fn event(handle: u64, bytes: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(bytes) ?? return 0
+    let e = std.json.decode<Event>(text) ?? return 0
+    std.hot.with_box_mut<State, u32>(handle) { mut s =>
+        let reply = update(mut s, e)
+        s.pending = std.json.encode(reply)
+        s.pending.len().to_u32()
+    }
+}
+
+@export("piamp_read")
+pub fn read(handle: u64, mut out: [u8]) -> u32 {
+    std.hot.with_box<State, u32>(handle) { s =>
+        if out.len() >= s.pending.len() {
+            for i in 0..s.pending.len() { out[i] = s.pending.byte(i) }
+        }
+        s.pending.len().to_u32()
+    }
+}

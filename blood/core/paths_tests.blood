@@ -1,0 +1,15 @@
+namespace piamp
+
+test "only visible Albums and Singles paths are accepted" {
+    for path in ["", "Albums", "Singles", "Albums/Artist - Album/01.mp3", "Singles/Été & music.mp3"] { assert valid_path(path) }
+    for path in ["/Albums", "Other/track.mp3", "Albums/../Other", "Albums/.hidden/a", "Singles/._song.mp3", "Albums//a", "Albums\\a", "Albums/a\u{0}b"] { assert !valid_path(path) }
+}
+
+test "natural ordering handles arbitrarily long numeric runs without integer overflow" {
+    assert natural_cmp("2 song", "10 song") == .Less
+    assert natural_cmp("a 0002", "a 2") == .Equal
+    assert natural_cmp("a 9999999999999999999999999", "a 10000000000000000000000000") == .Less
+    assert natural_cmp("ABC", "abc") == .Equal
+    assert is_audio("Song.MP3")
+    assert !is_audio("folder.jpg")
+}

@@ -1,0 +1,145 @@
+namespace piamp.client
+
+priv fn track(name: str, path: str) -> piamp.Entry { piamp.Entry { name: name.clone(), path: path.clone(), kind: "track" } }
+priv fn lib(path: str, entries: Vec<piamp.Entry>) -> piamp.Library { piamp.Library { path: path.clone(), name: path.clone(), parent: .Some(piamp.parent(path)), entries: entries.clone() } }
+
+priv fn ready(mut s: State, path: str, items: Vec<piamp.Entry>) {
+    let r = update(mut s, Event { kind: "navigate", text: path.clone() })
+    let _ = update(mut s, Event { kind: "library", token: r.token, library: .Some(lib(path, items)) })
+}
+
+test "an unavailable listing is distinct from a successfully loaded empty folder" {
+    let s = State {}
+    let r = update(mut s, Event { kind: "navigate", text: "Albums/Test" })
+    assert !r.listed
+    assert update(mut s, Event { kind: "viewport", width: 360 }).html.is_none()
+    assert update(mut s, Event { kind: "search", text: "test" }).html.is_none()
+    let empty = update(mut s, Event { kind: "library", token: r.token, library: .Some(lib("Albums/Test", [])) })
+    assert empty.listed && empty.html.is_some()
+}
+
+test "direct singles stop at end unless repeat is enabled" {
+    let s = State {}
+    ready(mut s, "Singles", [track("direct.mp3", "Singles/direct.mp3")])
+    let r = update(mut s, Event { kind: "message", value: 200000 })
+    assert r.playback.is_some()
+    assert s.playlist.len() == 1 && s.single
+    assert update(mut s, Event { kind: "ended" }).control == "stop"
+    let _ = update(mut s, Event { kind: "repeat" })
+    assert update(mut s, Event { kind: "ended" }).playback.is_some()
+}
+
+test "stale navigation and folder play cannot replace a newer choice" {
+    let s = State {}
+    let a = update(mut s, Event { kind: "navigate", text: "Albums" })
+    let _ = update(mut s, Event { kind: "navigate", text: "Singles" })
+    let _ = update(mut s, Event { kind: "library", token: a.token, library: .Some(lib("Albums", [])) })
+    assert s.library.is_none()
+    ready(mut s, "Singles", [track("new.mp3", "Singles/new.mp3")])
+    let _ = update(mut s, Event { kind: "message", value: 200000 })
+    let r = update(mut s, Event { kind: "folder_play", token: 0, library: .Some(lib("Albums", [track("old.mp3", "Albums/old.mp3")])) })
+    assert r.playback.is_none()
+    assert current(s).unwrap_or(track("", "")).path == "Singles/new.mp3"
+}
+
+test "large lists mount a bounded window and escape names and paths in the Blood UI projection" {
+    let s = State {}
+    let items: Vec<piamp.Entry> = []
+    for i in 0..5000 { items.push(track("<song $i>.mp3", "Singles/<song $i>.mp3")) }
+    ready(mut s, "Singles", items)
+    let html = render(s)
+    assert html.len() < 30000
+    assert html.contains("&lt;song 0&gt;")
+    assert !html.contains("<song")
+    assert !html.contains("song 4999")
+    let _ = update(mut s, Event { kind: "search", text: "4999" })
+    assert s.tracks.len() == 1
+    assert render(s).contains("4999")
+}
+
+test "a single selected during album playback replaces the album play order" {
+    let s = State {}
+    ready(mut s, "Albums/Test", [track("a.mp3", "Albums/Test/a.mp3"), track("b.mp3", "Albums/Test/b.mp3")])
+    let _ = update(mut s, Event { kind: "play_all" })
+    ready(mut s, "Singles", [track("one.mp3", "Singles/one.mp3"), track("two.mp3", "Singles/two.mp3")])
+    let _ = update(mut s, Event { kind: "message", value: 200000 })
+    assert s.single && s.playlist.len() == 1
+    assert update(mut s, Event { kind: "ended" }).control == "stop"
+}
+
+test "Play all uses a temporary playlist and shuffle visits each track once" {
+    let s = State {}
+    ready(mut s, "Singles", [track("a.mp3", "Singles/a.mp3"), track("b.mp3", "Singles/b.mp3"), track("c.mp3", "Singles/c.mp3")])
+    let first = update(mut s, Event { kind: "play_all" })
+    assert first.playback.is_some() && s.playlist.len() == 3 && !s.single
+    let _ = update(mut s, Event { kind: "shuffle" })
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(current(s).unwrap_or(track("", "")).path.clone())
+    for _ in 0..2 {
+        let r = update(mut s, Event { kind: "ended", value: 99 })
+        assert r.playback.is_some()
+        assert visited.insert(current(s).unwrap_or(track("", "")).path.clone())
+    }
+    assert update(mut s, Event { kind: "ended" }).control == "stop"
+}
+
+test "folder bookmarks survive overlapping loading screens and a new navigation cancels pending folder play" {
+    let s = State {}
+    ready(mut s, "Albums", [piamp.Entry { name: "Album", path: "Albums/Album", kind: "folder" }])
+    let _ = update(mut s, Event { kind: "viewport", offset: 1800 })
+    let pending = update(mut s, Event { kind: "message", value: 500000, offset: 1800 })
+    assert pending.load_play == .Some("Albums/Album")
+    let back = update(mut s, Event { kind: "navigate", text: "Albums" })
+    assert back.scroll == .Some(1800)
+    let r = update(mut s, Event { kind: "folder_play", token: pending.play_token, library: .Some(lib("Albums/Album", [track("old.mp3", "Albums/Album/old.mp3")])) })
+    assert r.playback.is_none()
+}
+
+test "large album grids retain bounded windows and skip unchanged scroll geometry" {
+    let s = State {}
+    let folders: Vec<piamp.Entry> = []
+    for i in 0..2000 { folders.push(piamp.Entry { name: "Artist - Album $i", path: "Albums/Album $i", kind: "folder" }) }
+    ready(mut s, "Albums", folders)
+    let initial = update(mut s, Event { kind: "viewport", width: 390, height: 844, mobile: true, offset: 100 })
+    assert initial.html.is_some()
+    assert update(mut s, Event { kind: "viewport", width: 390, height: 844, mobile: true, offset: 101 }).html.is_none()
+    let deep = update(mut s, Event { kind: "viewport", width: 390, height: 844, mobile: true, offset: 100000 })
+    assert deep.html.is_some()
+    assert deep.html.unwrap_or("").len() < 30000
+    assert !render(s).contains("Album 0</span>")
+}
+
+test "a song found through album search continues in album order to the end" {
+    let s = State {}
+    ready(mut s, "Albums/Test", [
+        piamp.Entry { kind: "folder", name: "Art", path: "Albums/Test/Art" },
+        track("a.mp3", "Albums/Test/a.mp3"), track("b.mp3", "Albums/Test/b.mp3"), track("c.mp3", "Albums/Test/c.mp3")
+    ])
+    let _ = update(mut s, Event { kind: "search", text: "b.mp3" })
+    assert s.tracks.len() == 1
+    assert update(mut s, Event { kind: "message", value: 200002 }).selected == "Albums/Test/b.mp3"
+    ready(mut s, "Singles", [track("single.mp3", "Singles/single.mp3")])
+    assert update(mut s, Event { kind: "ended" }).selected == "Albums/Test/c.mp3"
+    assert update(mut s, Event { kind: "ended" }).control == "stop"
+}
+
+test "cover playback starts the album and stops at the end" {
+    let s = State {}
+    let items: Vec<piamp.Entry> = [track("a.mp3", "Albums/Test/a.mp3"), track("b.mp3", "Albums/Test/b.mp3")]
+    let started = update(mut s, Event { kind: "folder_play", library: .Some(lib("Albums/Test", items)) })
+    assert started.selected == "Albums/Test/a.mp3"
+    assert update(mut s, Event { kind: "ended" }).selected == "Albums/Test/b.mp3"
+    assert update(mut s, Event { kind: "ended" }).control == "stop"
+}
+
+test "Singles keep the whole escaped filename stem, including numeric prefixes" {
+    let s = State {}
+    ready(mut s, "Singles", [
+        track("Tío & Co - <Day>.wav", "Singles/Tío & Co - <Day>.wav"),
+        track("001 - Intro.mp3", "Singles/001 - Intro.mp3")
+    ])
+    let html = render(s)
+    assert html.contains(">Tío &amp; Co - &lt;Day&gt;</span>")
+    assert !html.contains("track-artist") && !html.contains("track-time")
+    assert html.contains(">001 - Intro</span>")
+}

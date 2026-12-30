@@ -1,0 +1,67 @@
+namespace piamp.server
+
+@derive(Copy)
+pub struct Denied { status: u16 }
+
+pub fn resolve(root: str, path: str) -> str needs { std.sys.Fs } fails { Denied, std.sys.IoError } {
+    if !piamp.valid_path(path) { fail Denied { status: 403 } }
+    let full = root.clone()
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        full = std.path.join(full, part)
+        if std.sys.Fs.stat(full)?.kind == .Symlink { fail Denied { status: 403 } }
+    }
+    full
+}
+
+pub fn browse(root: str, path: str) -> piamp.Library needs { std.sys.Fs } fails { Denied, std.sys.IoError } {
+    let full = resolve(root, path)?
+    if std.sys.Fs.stat(full)?.kind != .Dir { fail Denied { status: 400 } }
+    let entries: Vec<piamp.Entry> = []
+    for e in std.sys.Fs.list(full)? {
+        if e.hidden || e.name.starts_with(".") { continue }
+        let folder = e.kind == .Dir
+        if path.is_empty() {
+            if !folder || !piamp.collection(e.name) { continue }
+        } else if !folder && (e.kind != .File || !piamp.is_audio(e.name)) { continue }
+        if entries.len() >= 50000 { fail Denied { status: 413 } }
+        entries.push(piamp.Entry {
+            name: e.name.clone()
+            path: if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }
+            kind: if folder { "folder" } else { "track" }
+            extension: if folder { .None } else { .Some(piamp.extension(e.name)) }
+        })
+    }
+    entries.sort_by { a, b =>
+        if a.kind != b.kind { if a.kind == "folder" { .Less } else { .Greater } }
+        else { piamp.natural_cmp(a.name, b.name) }
+    }
+    let parts = path.split("/")
+    piamp.Library {
+        path: path.clone()
+        name: if path.is_empty() { "Your music" } else { parts[parts.len()-1].clone() }
+        parent: if path.is_empty() { .None } else { .Some(piamp.parent(path)) }
+        entries: move entries
+    }
+}
+
+pub fn audio_path(root: str, path: str) -> str needs { std.sys.Fs } fails { Denied, std.sys.IoError } {
+    let full = resolve(root, path)?
+    if !piamp.is_audio(path) || std.sys.Fs.stat(full)?.kind != .File { fail Denied { status: 404 } }
+    full
+}
+
+pub fn cover_path(root: str, path: str) -> Option<str> needs { std.sys.Fs } fails { Denied, std.sys.IoError } {
+    let full = resolve(root, path)?
+    if std.sys.Fs.stat(full)?.kind != .Dir { fail Denied { status: 404 } }
+    let names = ["folder.jpg", "cover.jpg", "folder.jpeg", "cover.jpeg", "folder.png", "cover.png", "front.jpg"]
+    let listing = std.sys.Fs.list(full)?
+    for name in names {
+        for e in listing {
+            if e.kind == .File && std.text.lower(e.name) == name {
+                return .Some(if path.is_empty() { e.name.clone() } else { "$path/${e.name}" })
+            }
+        }
+    }
+    .None
+}

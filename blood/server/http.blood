@@ -1,0 +1,161 @@
+namespace piamp.server
+
+@derive(Copy)
+priv struct Stream { fd: i32, at: u64, end: u64 }
+
+pub fn error(status: u16, text: str = "The music folder or file is unavailable.") -> http.Response {
+    http.Response.error_json(status, "music", text).with_header("Cache-Control", "no-store")
+}
+
+priv fn query_path(req: http.Request) -> str fails { Denied } {
+    let raw = std.text.from_utf8_slice(req.query()) ?? fail Denied { status: 400 }
+    let pairs = http.parse_query_pairs(raw) ?? fail Denied { status: 400 }
+    for (name, value) in pairs { if name == "path" { return value.clone() } }
+    ""
+}
+
+pub fn api(root: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    try {
+        let path = query_path(req)?
+        match req.route_id {
+            2 => http.Response.json(200, browse(root, path)?).with_header("Cache-Control", "no-store"),
+            4 | 6 => {
+                let file = audio_path(root, path)?
+                let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
+                defer std.sys.Fs.close(move fd) ?? ()
+                let t = read_tags(fd, req.route_id == 6)?
+                if req.route_id == 4 { http.Response.json(200, t.metadata).with_header("Cache-Control", "no-store") }
+                else if image_type(t.art.view_of()) is .Some(mime) {
+                    http.Response.bytes(200, t.art.clone()).with_content_type(mime).with_header("Cache-Control", "private, max-age=300").with_header("X-Content-Type-Options", "nosniff")
+                } else { error(404, "No browser-compatible embedded artwork.").with_header("Cache-Control", "private, max-age=60") }
+            },
+            _ => error(404),
+        }
+    } catch {
+        Denied { status } => error(status),
+        std.sys.IoError { .. } => error(404),
+    }
+}
+
+// A bounded pool isolates folder/tag reads from the HTTP reactor.
+pub layer Disk(root: str): http.WorkerHandler needs { std.sys.Fs } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(api(root, req))
+    }
+}
+
+pub layer Server(root: str, web: str): http.Exchange needs { std.sys.Fs } {
+    let streams: std.sync.Mutex<Map<u64, Stream>> = std.sync.Mutex.new<Map<u64, Stream>>(Map.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/health", 1)?
+        b.add_with_plan(.Get, "/api/library", 2, .Worker { max_bytes: .Some(0) })?
+        b.add(.Get, "/api/audio", 3)?
+        b.add_with_plan(.Get, "/api/metadata", 4, .Worker { max_bytes: .Some(0) })?
+        b.add(.Get, "/api/cover", 5)?
+        b.add_with_plan(.Get, "/api/track-art", 6, .Worker { max_bytes: .Some(0) })?
+        b.add(.Get, "/*asset", 7)?
+        b.add(.Get, "/", 8)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(reply) { return .Reply(reply) }
+        if req.route_id == 1 {
+            return .Reply(http.Response.text(200, r#"{"status":"ok","name":"PiAmp","version":"blood-0.1.0"}"#).with_content_type("application/json"))
+        }
+        if req.route_id == 2 || req.route_id == 4 || req.route_id == 6 { return .Reply(api(root, req)) }
+        try {
+            let base = web.clone()
+            let raw = std.text.from_utf8_slice(req.path()) ?? fail Denied { status: 400 }
+            let cache = "public, max-age=0, must-revalidate"
+            let shell = req.route_id == 8 || raw == "/index.html"
+            if shell {
+                // Packaged files have deterministic mtimes. Same-size shell builds
+                // can share a weak filesystem ETag, so always send the entrypoint.
+                cache = "no-store"
+                req.head.headers = std.bytes.Span { off: 0, len: 0 }
+                req.head.header_count = 0
+            }
+            if req.route_id == 3 || req.route_id == 5 {
+                let path = query_path(req)?
+                let relative = path.clone()
+                if req.route_id == 3 { let _ = audio_path(root, path)? }
+                else {
+                    relative = cover_path(root, path)? ?? return .Reply(error(404, "No folder artwork.").with_header("Cache-Control", "private, max-age=60"))
+                    cache = "private, max-age=300"
+                }
+                base = root.clone()
+                raw = "/"
+                let parts = relative.split("/")
+                for i in 0..parts.len() {
+                    if i > 0 { raw.push("/") }
+                    std.url.encode_component(mut raw, parts[i])
+                }
+            } else if !asset_allowed(raw) { return .Reply(error(404)) }
+            let rep = http.open_static_file(std.path.OsPath.from_str(base), raw, req,
+                http.FileOptions { cache_control: .Some(cache.clone()), symlinks: .Forbid })
+            match move rep {
+                .Reply(reply) => .Reply(if reply.status >= 400 { reply.with_header("Cache-Control", "no-store") } else { move reply }),
+                .File { head, file, offset, len } => {
+                    errdefer std.sys.Fs.close(move file) ?? ()
+                    let response = http.ResponseHead.new(head.status)
+                    response.headers.set("Content-Type", head.content_type)?
+                    if !shell {
+                        response.headers.set("ETag", head.etag)?
+                        response.headers.set("Last-Modified", head.last_modified)?
+                    }
+                    response.headers.set("Accept-Ranges", "bytes")?
+                    response.headers.set("Cache-Control", cache)?
+                    response.headers.set("X-Content-Type-Options", "nosniff")?
+                    if head.range is .Some(range) { response.headers.set("Content-Range", "bytes ${range.start}-${range.end-1}/${head.total_len}")? }
+                    if head.is_head {
+                        std.sys.Fs.close(move file) ?? ()
+                        let r = http.Response { status: head.status, content_type: head.content_type.clone(), headers: "", body: .SizedEmpty(len) }
+                        r.headers = ""
+                        for h in response.headers.entries() { r = r.with_header(h.name, std.text.from_utf8_lossy(h.value.view_of())) }
+                        .Reply(move r)
+                    } else {
+                        let key = meta.conn_id.raw()
+                        let stream = Stream { fd: std.os.into_raw(move file), at: offset, end: offset+len }
+                        streams.with { mut map => map.insert(key, stream) }
+                        .Pull { head: move response, flight: http.FlightId.new(key) }
+                    }
+                },
+            }
+        } catch {
+            Denied { status } => .Reply(error(status)),
+            std.sys.IoError { .. } => .Reply(error(404)),
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Reply(error(500)),
+        }
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let key = flight.raw()
+        let .Some(stream) = streams.with { mut map => map.remove(key) } else { return .Abort }
+        let fd = std.os.from_raw(stream.fd)
+        let result = try {
+            let n = std.sys.Fs.read_at(fd, stream.at, std.num.min<u64>(65536, stream.end-stream.at), mut out)?
+            if n == 0 && stream.at != stream.end { .Abort }
+            else {
+                stream.at += n
+                if stream.at == stream.end { .Done } else { .More }
+            }
+        } catch { std.sys.IoError { .. } => .Abort }
+        if result == .More {
+            stream.fd = std.os.into_raw(move fd)
+            streams.with { mut map => map.insert(key, stream) }
+        } else { std.sys.Fs.close(move fd) ?? () }
+        result
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if (streams.with { mut map => map.remove(meta.conn_id.raw()) }) is .Some(s) { std.sys.Fs.close(std.os.from_raw(s.fd)) ?? () }
+    }
+}
+
+priv fn asset_allowed(path: str) -> bool {
+    for name in ["/", "/index.html", "/style.css", "/wasm.css", "/host.js", "/piamp.wasm", "/visualizer.js", "/media-session.js", "/library-cache.js", "/icons.svg", "/favicon.ico", "/favicon.svg", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/site.webmanifest"] {
+        if path == name { return true }
+    }
+    false
+}

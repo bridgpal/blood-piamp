@@ -1,0 +1,19 @@
+namespace piamp
+
+@derive(std.Json, Eq)
+pub struct Entry { name: str, path: str, kind: str, extension: Option<str> = .None }
+
+@derive(std.Json, Eq)
+pub struct Library { path: str, name: str, parent: Option<str>, entries: Vec<Entry> }
+
+@derive(std.Json)
+pub struct Metadata {
+    title: Option<str> = .None
+    artist: Option<str> = .None
+    album: Option<str> = .None
+    year: Option<u32> = .None
+    track: Option<u32> = .None
+    duration: f64 = 0.0
+    bitrate: Option<u32> = .None
+    sample_rate: Option<u32> = .None
+}

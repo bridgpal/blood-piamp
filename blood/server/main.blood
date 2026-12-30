@@ -1,0 +1,56 @@
+namespace piamp.server
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        try {
+            let music = std.sys.Env.var("PIAMP_MUSIC_DIR") ?? return fail_start("Set PIAMP_MUSIC_DIR to your mounted Music folder.")
+            let root = std.sys.Fs.resolve(music)?
+            if std.sys.Fs.stat(root)?.kind != .Dir { return fail_start("The music root must be a directory.") }
+            let web = std.sys.Env.var("PIAMP_WEB_DIR") ?? "target/blood/web"
+            let address = std.sys.Env.var("PIAMP_LISTEN") ?? "127.0.0.1:3030"
+            let parts = address.split(":")
+            if parts.len() != 2 { return fail_start("PIAMP_LISTEN must be an IPv4 address and port.") }
+            let addr: u32 = 0
+            let octets = parts[0].split(".")
+            if octets.len() != 4 { return fail_start("PIAMP_LISTEN must use an IPv4 address.") }
+            for octet in octets {
+                let n = std.num.parse_u64(octet)?
+                if n > 255 { return fail_start("Invalid IPv4 address.") }
+                addr = (addr << 8) | n.to_u32()
+            }
+            let port = std.num.parse_u64(parts[1])?
+            if port > 65535 { return fail_start("Invalid listening port.") }
+            provide { Disk(root), Server(root, web), http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+                let pool = http.WorkerPool.new(http.WorkerConfig { workers: std.num.min<u64>(4, http.WorkerPool.max_workers()), offload: http.OffloadOptions { max_in_flight: 4 } })?
+                defer pool.release()
+                scope {
+                    let worker = fork { pool.run() }
+                    defer {
+                        pool.close()
+                        let _ = worker.join()
+                    }
+                    provide { http.WorkerLane.FromPool(pool) } {
+                        let signals = std.sys.Signals.open([.Int, .Term])?
+                        defer signals.close() ?? ()
+                        let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port: port.to_u16(), max_conns: 64 })?
+                        defer handle.release()
+                        std.sys.Stdio.eprintln("PiAmp Blood · http://$address")
+                        server.run_on_signals(signals)?
+                    }
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => fail_start("Unable to open the music root, web assets, or listener."),
+            std.Malformed => fail_start("Invalid PIAMP_LISTEN."),
+            std.Overflow => fail_start("Invalid PIAMP_LISTEN."),
+            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail_start("Route configuration failed."),
+            http.WorkerLimitExceeded { .. } => fail_start("Unable to start filesystem workers."),
+        }
+    }
+}
+
+priv fn fail_start(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}

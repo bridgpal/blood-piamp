@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Variation A: lime bolt badge on the opaque PiAmp app background. -->
+  <rect width="128" height="128" fill="#0b0d0e"/>
+  <g transform="translate(24 24) scale(1.666666667)">
+  <rect width="48" height="48" rx="13" fill="#c1ea8b"/>
+  <path d="M28 7 12 27h11l-4 14 17-22H25z" fill="#17211b"/>
+  </g>
+</svg>

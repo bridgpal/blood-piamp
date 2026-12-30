@@ -1,0 +1,94 @@
+namespace piamp.server
+
+priv fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in ["/music/Albums/Artist - Album", "/music/Singles", "/music/Other", "/web"] { std.sys.Fs.make_dir_all(path)? }
+    for path in ["/music/Singles/10 song.mp3", "/music/Singles/2 song.mp3", "/music/Singles/._track.mp3", "/music/Other/private.mp3"] {
+        std.sys.Fs.write(path, std.bytes.of_str("0123456789"))?
+    }
+    std.sys.Fs.symlink("/music/Other/private.mp3", "/music/Singles/other.mp3")?
+    std.sys.Fs.symlink("/etc/passwd", "/music/Singles/escape.mp3")?
+}
+
+test "read-only library hides other collections, sidecars, links and sorts filenames naturally" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        let root = browse("/music", "")?
+        assert root.entries.len() == 2
+        let singles = browse("/music", "Singles")?
+        assert singles.entries.len() == 2
+        assert singles.entries[0].name == "2 song.mp3"
+        for path in ["Other", "Singles/../Other", "Singles/._track.mp3", "Singles/other.mp3", "Singles/escape.mp3"] {
+            let resolved: Option<str> = try resolve("/music", path)
+            assert resolved.is_none()
+        }
+    }
+}
+
+test "Blood HTTP routes preserve byte ranges, HEAD, missing art caching and collection confinement" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        provide { Server("/music", "/web") } {
+            let get = http.call_exchange(http.TestReq.get("/api/audio?path=Singles%2F2%20song.mp3").header("Range", "bytes=2-5"))
+            assert get.status == 206
+            assert get.header("Content-Range") == .Some("bytes 2-5/10")
+            assert get.body.view_of() == b"2345"
+            let head = http.call_exchange(http.TestReq.new(.Head, "/api/audio?path=Singles%2F2%20song.mp3").header("Range", "bytes=2-5"))
+            assert head.status == 200
+            assert head.body.view_of().is_empty()
+            assert head.header("Content-Range").is_none()
+            assert http.call_exchange(http.TestReq.get("/api/audio?path=Singles%2F2%20song.mp3").header("Range", "bytes=99-")).status == 416
+            for path in ["Other%2Fprivate.mp3", "Singles%2Fescape.mp3", "Singles%2Fother.mp3", "Singles%2F._track.mp3", "Singles%2F..%2FOther%2Fprivate.mp3"] {
+                let reply = http.call_exchange(http.TestReq.get("/api/audio?path=$path"))
+                assert reply.status == 403
+                assert reply.header("Cache-Control") == .Some("no-store")
+            }
+            let cover = http.call_exchange(http.TestReq.get("/api/cover?path=Singles"))
+            assert cover.status == 404
+            assert cover.header("Cache-Control") == .Some("private, max-age=60")
+            assert http.call_exchange(http.TestReq.get("/api/cover?path=Other")).header("Cache-Control") == .Some("no-store")
+            assert http.call_exchange(http.TestReq.get("/package.lock")).status == 404
+            assert http.call_exchange(http.TestReq.new(.Post, "/api/audio?path=Singles%2F2%20song.mp3")).status == 405
+        }
+    }
+}
+
+test "entrypoint reloads fetch new same-length builds despite stale cache validators" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        std.sys.Fs.write("/web/index.html", std.bytes.of_str("<html>one</html>"))?
+        provide { Server("/music", "/web") } {
+            let first = http.call_exchange(http.TestReq.get("/"))
+            assert first.status == 200
+            assert first.header("Cache-Control") == .Some("no-store")
+            assert first.header("ETag").is_none()
+            std.sys.Fs.write("/web/index.html", std.bytes.of_str("<html>two</html>"))?
+            for path in ["/", "/index.html"] {
+                let next = http.call_exchange(http.TestReq.get(path).header("If-None-Match", "*").header("If-Modified-Since", "Fri, 01 Jan 2100 00:00:00 GMT"))
+                assert next.status == 200
+                assert next.body.view_of() == b"<html>two</html>"
+                assert next.header("Cache-Control") == .Some("no-store")
+                assert next.header("ETag").is_none()
+                assert next.header("Last-Modified").is_none()
+            }
+            let head = http.call_exchange(http.TestReq.new(.Head, "/").header("If-None-Match", "*"))
+            assert head.status == 200
+            assert head.body.view_of().is_empty()
+        }
+    }
+}
+
+test "ID3 text and embedded artwork are read without changing the input bytes" {
+    let t = Tags {}
+    id3_frame(mut t, "TIT2", b"\x03A title", false)
+    id3_frame(mut t, "TPE1", b"\x01\xff\xfeA\x00r\x00t\x00", false)
+    assert t.metadata.title == .Some("A title")
+    assert t.metadata.artist == .Some("Art")
+    id3_frame(mut t, "APIC", b"\x03image/png\x00\x03\x00\x89PNG\r\n\x1a\nimage", false)
+    assert t.art.is_empty()
+    id3_frame(mut t, "APIC", b"\x03image/png\x00\x03\x00\x89PNG\r\n\x1a\nimage", true)
+    assert image_type(t.art.view_of()) == .Some("image/png")
+    assert t.front
+    id3_frame(mut t, "APIC", b"", true)
+    id3_frame(mut t, "APIC", b"\x03", true)
+    id3_frame(mut t, "APIC", b"\x03bad", true)
+}
