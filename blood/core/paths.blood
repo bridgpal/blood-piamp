@@ -37,8 +37,11 @@ pub fn label(name: str) -> str {
 }
 
 pub fn natural_cmp(a: str, b: str) -> Ordering {
-    let aa = std.text.lower(a)
-    let bb = std.text.lower(b)
+    natural_cmp_lowered(std.text.lower(a), std.text.lower(b))
+}
+
+// Directory listings can lowercase each name once before sorting.
+pub fn natural_cmp_lowered(aa: str, bb: str) -> Ordering {
     let i: u64 = 0
     let j: u64 = 0
     while i < aa.len() && j < bb.len() {

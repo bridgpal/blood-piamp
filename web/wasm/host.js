@@ -62,7 +62,10 @@
   };
 
   // One tiny same-origin sample per decoded sleeve. Never scan tracks for colors.
+  const sleeveColors = new Map();
   function sleeveColor(image) {
+    const url = image.currentSrc || image.src;
+    if (sleeveColors.has(url)) return sleeveColors.get(url);
     try {
       const sample = document.createElement("canvas");
       sample.width = sample.height = 8;
@@ -77,7 +80,12 @@
         total += weight;
         for (let j = 0; j < 3; j++) rgb[j] += pixels[i + j] * weight;
       }
-      if (total) return `rgb(${rgb.map(c => Math.round(3 + c / total * .48)).join(" ")})`;
+      if (total) {
+        const color = `rgb(${rgb.map(c => Math.round(3 + c / total * .48)).join(" ")})`;
+        if (sleeveColors.size >= 32) sleeveColors.delete(sleeveColors.keys().next().value);
+        sleeveColors.set(url, color);
+        return color;
+      }
     } catch { /* Missing or unreadable art uses the neutral mast. */ }
     return "";
   }
@@ -156,6 +164,52 @@
 
   const display = player.querySelector(".track-display");
   let opener = $("expand");
+  // Keep the URL unchanged. Each visit has its own filter and logical scroll
+  // position, captured on departure rather than writing history on every scroll.
+  const visits = new Map();
+  let route = null;
+  let home = "";
+  history.scrollRestoration = "manual";
+  function rememberVisit() {
+    if (!route || !view?.listed) return;
+    visits.delete(route.id);
+    visits.set(route.id, { query: view.query, offset: Math.floor(logicalTop()) });
+    if (visits.size > 128) visits.delete(visits.keys().next().value);
+  }
+  function visit(path, expanded = false) {
+    if (!path || (route?.path === path && route.expanded === expanded)) return;
+    rememberVisit();
+    const next = { id: random(), path, expanded, from: route && !route.expanded ? route.path : null };
+    try {
+      if (route) history.pushState({ piamp: next }, "");
+      else history.replaceState({ piamp: next }, "");
+      route = next;
+    } catch {
+      // A browser can throttle history writes. Keep ordinary navigation usable.
+      route = null;
+    }
+  }
+  function restoreVisit(next) {
+    rememberVisit();
+    // A reload keeps the folder, but there is no track to expand until Play.
+    const open = next.expanded && !!active;
+    route = { ...next, expanded: open };
+    if (open !== player.classList.contains("expanded")) expand(open, opener);
+    const saved = visits.get(next.id);
+    // Closing the player normally just uncovers the existing library.
+    if (next.path !== view.path || (saved && (saved.query !== view.query ||
+        saved.offset !== Math.floor(logicalTop())))) {
+      dispatch("navigate", { text: next.path, saved });
+    }
+  }
+  window.addEventListener("popstate", event => {
+    if (loaded && route && event.state?.piamp) restoreVisit(event.state.piamp);
+  });
+
+  function closePlayer() {
+    if (route?.expanded) history.back();
+    else expand(false);
+  }
   function expand(open, source) {
     if (open) {
       opener = source;
@@ -270,7 +324,7 @@
     if (!list) { wrapped = null; return; }
     const first = Number(list.dataset.first), size = Number(list.dataset.size), count = Number(list.dataset.count);
     const width = list.clientWidth;
-    if (!wrapped || wrapped.width !== width || wrapped.extra.length !== count + 1) {
+    if (!wrapped || wrapped.width !== width || wrapped.size !== size || wrapped.extra.length !== count + 1) {
       wrapped = { width, size, extra: new Int32Array(count + 1) };
     }
     const { extra } = wrapped;
@@ -346,10 +400,11 @@
 
   function apply(reply) {
     const changingFolder = view?.path !== reply.path;
+    if (reply.load !== null && changingFolder && route?.path !== reply.path) visit(reply.path);
     view = reply;
     if (changingFolder) toast("");
     // Audio starts in the original gesture before any DOM construction or metadata request.
-    if (reply.playback) startTrack(reply.playback);
+    if (reply.playback) startTrack(reply.playback, reply.can_step, reply.playback_title);
     else if (reply.control === "toggle") {
       if (playAttempt?.timer || (!audio.paused && !audio.ended && !audio.error)) pausePlayback();
       else play();
@@ -426,10 +481,17 @@
             if (nav) nav.dataset.path = entry.path;
           }
           const first = library.entries.find(e => /^albums$/i.test(e.path)) || library.entries[0];
-          if (first) { dispatch("navigate", { text: first.path }); return; }
+          if (first) {
+            home = first.path;
+            const initial = history.state?.piamp;
+            if (typeof initial?.path === "string" && library.entries.some(e => initial.path === e.path || initial.path.startsWith(e.path + "/"))) {
+              restoreVisit(initial);
+            } else dispatch("navigate", { text: home });
+            return;
+          }
         }
         dispatch("library", { library, token });
-        if (reply.load_play === path) dispatch("folder_play", { library, token: reply.play_token });
+        if (reply.load_play === path) dispatch("folder_play", { text: path, token: reply.play_token });
       }).catch((error) => {
         if (pendingNavigation !== token || view.path !== path) return;
         navigating = false;
@@ -520,13 +582,17 @@
     pending?.catch(error => { if (playAttempt === attempt) startFailed(error); });
   }
 
-  function startTrack(entry) {
+  // Only a successfully loaded folder cover can carry over to another track.
+  let playingCover = null;
+  let pendingDetails = null;
+  function startTrack(entry, canStep, trackTitle) {
     active = entry;
     trackToken++;
     audio.src = apiUrl("audio", entry.path);
     const single = isSingle(entry.path);
-    const folder = albumName(folderOf(entry.path));
-    const song = single ? trackName(label(entry.name)) : {title: label(entry.name), artist: folder.artist};
+    const directory = folderOf(entry.path);
+    const folder = albumName(directory);
+    const song = single ? trackName(label(entry.name)) : {title: trackTitle || label(entry.name), artist: folder.artist};
     $("now-title").textContent = song.title;
     $("now-subtitle").textContent = song.artist || folder.title;
     player.classList.toggle("single", single);
@@ -534,33 +600,49 @@
     $("now-art").hidden = single;
     $("track-destination").textContent = single ? "Show in Singles" : `View album · ${folder.title}`;
     $("show-track").querySelector("use").setAttribute("href", single ? "/icons.svg#music" : "/icons.svg#disc-3");
-    $("playing-sleeve").hidden = true;
-    $("large-image").removeAttribute("src");
-    player.style.removeProperty("--playing-color");
-    $("now-art").replaceChildren(icon("disc-3"));
-    document.title = `${label(entry.name)} · PiAmp`;
-    const media = { ...song, album: single ? "" : folder.title, artwork: [] };
-    systemMedia.setTrack(media);
-    play();
-    if (!isSingle(entry.path)) loadArt(entry, trackToken, media);
+    const cover = single ? null : apiUrl("cover", directory);
+    if (playingCover?.url !== cover) {
+      playingCover = null;
+      $("playing-sleeve").hidden = true;
+      $("large-image").removeAttribute("src");
+      player.style.removeProperty("--playing-color");
+      $("now-art").replaceChildren(icon("disc-3"));
+    }
+    document.title = `${single ? label(entry.name) : song.title} · PiAmp`;
+    const media = { ...song, album: single ? "" : folder.title, artwork: playingCover?.artwork ?? [] };
+    systemMedia.setTrack(media, canStep);
     const token = trackToken;
     const cached = metadataCache.get(entry.path);
-    const tags = cached ? Promise.resolve(cached) : request("metadata", entry.path).then((data) => {
-      if (metadataCache.size >= 64) metadataCache.delete(metadataCache.keys().next().value);
-      metadataCache.set(entry.path, data);
-      return data;
-    });
-    tags.then((data) => {
+    function applyTags(data) {
       if (token !== trackToken) return;
       if (data.artist) { $("now-subtitle").textContent = data.artist; media.artist = data.artist; }
       if (data.album) media.album = data.album;
-      if (data.title) media.title = data.title;
+      const title = data.title?.trim();
+      if (title) {
+        media.title = title;
+        if (!single) {
+          $("now-title").textContent = title;
+          document.title = `${title} · PiAmp`;
+        }
+      }
       systemMedia.updateMetadata(media);
-    }).catch(() => { /* Optional tags never delay or stop audio. */ });
+    }
+    // Replacing this callback drops work for tracks skipped before playback.
+    // Keep it through retries and consume it once, even if a seek fires playing.
+    pendingDetails = () => {
+      if (cover && !playingCover) loadArt(cover, entry, token, media);
+      if (!cached) request("metadata", entry.path).then((data) => {
+        if (metadataCache.size >= 64) metadataCache.delete(metadataCache.keys().next().value);
+        metadataCache.set(entry.path, data);
+        applyTags(data);
+      }).catch(() => { /* Optional tags never delay or stop audio. */ });
+    };
+    play();
+    if (cached) applyTags(cached);
   }
 
-  function loadArt(entry, token, media) {
-    const choices = [apiUrl("cover", folderOf(entry.path)), apiUrl("track-art", entry.path)];
+  function loadArt(cover, entry, token, media) {
+    const choices = [cover, apiUrl("track-art", entry.path)];
     const image = document.createElement("img");
     image.alt = ""; image.decoding = "async";
     let attempt = 0;
@@ -571,6 +653,7 @@
       $("playing-sleeve").hidden = false;
       player.style.setProperty("--playing-color", sleeveColor(image));
       media.artwork = [{ src: new URL(image.src, location.href).href }];
+      if (attempt === 0) playingCover = { url: cover, artwork: media.artwork };
       systemMedia.updateMetadata(media);
     };
     image.onerror = () => { if (token === trackToken && ++attempt < choices.length) image.src = choices[attempt]; };
@@ -612,8 +695,11 @@
     setVisualizer($("spectrum").hidden);
     save("spectrum", !$("spectrum").hidden);
   };
-  for (const id of ["expand", "go-playing"]) $(id).onclick = event => expand(true, event.currentTarget);
-  $("collapse").onclick = () => expand(false);
+  for (const id of ["expand", "go-playing"]) $(id).onclick = event => {
+    visit(view.path, true);
+    expand(true, event.currentTarget);
+  };
+  $("collapse").onclick = closePlayer;
   $("open-search").onclick = () => searchVisible(true);
   $("clear-search").onclick = () => {
     dispatch("search", { text: "" });
@@ -634,15 +720,28 @@
     const nav = event.target.closest("[data-path].nav-item, #recent-list button[data-path]");
     if (nav) { dispatch("navigate", { text: nav.dataset.path }); return; }
     const command = event.target.closest("[data-command]")?.dataset.command;
-    if (command === "show_playing" && player.classList.contains("expanded")) expand(false);
+    if (command === "show_playing" && player.classList.contains("expanded")) {
+      expand(false);
+      visit(folderOf(active.path));
+    }
     if (command === "retry") dispatch("navigate", { text: view.path });
     else if (command) dispatch(command);
   });
-  document.querySelector(".brand").onclick = (event) => { event.preventDefault(); dispatch("navigate", { text: "" }); };
+  document.querySelector(".brand").onclick = (event) => { event.preventDefault(); dispatch("navigate", { text: home }); };
+  // Touch browsers can defer :active until release. Keep playback on click.
+  for (const button of document.querySelectorAll(".transport button:not(.mode-button)")) {
+    button.onpointerdown = event => {
+      if (event.isPrimary && event.pointerType !== "mouse") button.classList.add("held");
+    };
+    button.onpointerup = button.onpointercancel = button.onlostpointercapture = () => button.classList.remove("held");
+  }
   for (const [id, kind] of Object.entries({ "play-toggle": "toggle", previous: "previous", next: "next", shuffle: "shuffle", repeat: "repeat", "play-folder": "play_all" })) {
     $(id).onclick = () => { spectrum.prepare(); if (id === "previous" && audio.currentTime > 3) audio.currentTime = 0; else dispatch(kind, { value: random() }); };
   }
-  $("album-back").onclick = () => dispatch("navigate", { text: view.parent });
+  $("album-back").onclick = () => {
+    if (route?.from === view.parent) history.back();
+    else dispatch("navigate", { text: view.parent });
+  };
   $("search").oninput = () => {
     $("open-search").setAttribute("aria-expanded", "true");
     dispatch("search", { text: $("search").value });
@@ -675,6 +774,9 @@
     if (audio.paused || audio.error || audio.readyState < 2) return;
     cancelStart();
     message();
+    const details = pendingDetails;
+    pendingDetails = null;
+    details?.();
   });
   audio.addEventListener("pause", () => {
     // A failed load also queues a pause. Keep its scheduled retry cancellable.
@@ -688,7 +790,7 @@
   window.addEventListener("pagehide", cancelStart);
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
-      if (player.classList.contains("expanded")) expand(false);
+      if (player.classList.contains("expanded")) closePlayer();
       else if ($("open-search").getAttribute("aria-expanded") === "true" || event.target === $("search")) {
         event.preventDefault();
         cancelSearch();
@@ -709,7 +811,10 @@
   try {
     const response = await fetch("/piamp.wasm");
     if (!response.ok) throw new Error("The Wasm build is unavailable.");
-    const module = await WebAssembly.instantiate(await response.arrayBuffer(), {});
+    const streaming = WebAssembly.instantiateStreaming &&
+      response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() === "application/wasm";
+    const module = streaming ? await WebAssembly.instantiateStreaming(response, {}) :
+      await WebAssembly.instantiate(await response.arrayBuffer(), {});
     wasm = module.instance.exports;
     wasm.__wasm_call_ctors?.();
     handle = wasm.piamp_open();

@@ -13,11 +13,11 @@ A self-hosted music player for the folders you already have. PiAmp streams files
 - Scroll large collections with a grid that renders the visible items and a small buffer.
 - Run without a database, a startup scan, a cloud service or a Node.js server.
 
-PiAmp reads folders on demand. It uses filenames for browsing and reads optional tags and artwork separately. Playback uses browser codecs and HTTP byte ranges for seeking. PiAmp does not transcode files.
+PiAmp reads folders on demand. Browsing uses filenames and folder artwork. New requests for track tags and embedded artwork wait until playback starts. Playback uses browser codecs and HTTP byte ranges for seeking. PiAmp does not transcode files.
 
 ## Quick start
 
-Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Git, Python 3, Clang and LLD with `wasm-ld`. On macOS, the build script looks for Homebrew's `llvm` and `lld` packages. If you already use a different Blood version, run `blood toolchain install 0.0.26`. The workspace selects the pinned version.
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Git, Python 3, Clang and LLD with `wasm-ld`. On macOS, the build script looks for Homebrew's `llvm` and `lld` packages. If you already use a different Blood version, run `blood toolchain install 0.0.28`. The workspace selects the pinned version.
 
 ```sh
 git clone https://github.com/bridgpal/blood-piamp.git
@@ -42,7 +42,7 @@ Music/
 PIAMP_MUSIC_DIR="$HOME/Music" target/blood/piamp
 ```
 
-Open [127.0.0.1:3030](http://127.0.0.1:3030). Run the server from the repository root so it can find the web assets. Use `cover.jpg`, `folder.jpg` or their PNG equivalents for album covers. Hidden files and symbolic links are excluded.
+Open [127.0.0.1:3030](http://127.0.0.1:3030). Run the server from the repository root so it can find the web assets. Hidden files and symbolic links are excluded.
 
 **Access is local by default.** PiAmp has no built-in authentication. Anyone who can reach the server can browse and stream your library. Keep the loopback binding unless you have configured access controls for your network. Give the server read-only access to your music.
 
@@ -51,6 +51,12 @@ Open [127.0.0.1:3030](http://127.0.0.1:3030). Run the server from the repository
 | `PIAMP_MUSIC_DIR` | Required | Existing music directory |
 | `PIAMP_LISTEN` | `127.0.0.1:3030` | IPv4 address and port |
 | `PIAMP_WEB_DIR` | `target/blood/web` | Built client files |
+
+## Album titles and artwork
+
+Name a folder `Artist - Album` to show the artist and album separately. If the tracks share a consistent prefix and run in order from 1, PiAmp can display `Aster Pier - Daybreak - 02 - Eastbound.flac` as **02** and **Eastbound**. If the sequence has gaps or mixed naming, PiAmp keeps the original filenames without extensions. You can always search by filename.
+
+For predictable cover art, put `folder.jpg` or `cover.jpg` in the album folder. PiAmp also recognizes common names such as `front.png` and `album.webp`. If no name matches, it uses the only supported image in the folder. Disc subfolders can share the parent album’s cover.
 
 ## Player controls
 
@@ -62,6 +68,10 @@ Click an album to see its tracks, or use the play button on the cover to start l
 | J / K | Previous / next |
 | / | Search the current folder |
 | Esc | Close search or Now Playing |
+
+On supported lock screens, PiAmp offers Previous and Next for a sequence of tracks, or time skips for a standalone song. Both support seeking once the browser loads the timeline. Available controls vary by browser and operating system.
+
+Use your browser’s Back and Forward controls to revisit Albums, Singles, folders and Now Playing. PiAmp remembers the filter and scroll position for recent visits in the current tab. Playback continues as you browse. Reloading reopens the folder without starting audio.
 
 ## Raspberry Pi and Docker
 

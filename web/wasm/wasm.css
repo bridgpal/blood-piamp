@@ -33,7 +33,8 @@ button:active { filter: brightness(.9); }
 .icon, .brand svg { flex: none; width: 20px; height: 20px; display: block; }
 #workspace { display: grid; grid-template-columns: 210px minmax(0,1fr); min-height: 0; }
 .sidebar {
-  display: flex; flex-direction: column; padding: 19px 12px 18px; min-height: 0; overflow-y: auto;
+  --sidebar-inset: 12px;
+  display: flex; flex-direction: column; padding: 19px var(--sidebar-inset) 18px; min-height: 0; overflow-y: auto;
   background: linear-gradient(160deg,#222729,#131617 72%); border-right: 1px solid #050608b0;
   box-shadow: inset -1px 0 #fff1; scrollbar-width: thin;
 }
@@ -57,7 +58,6 @@ button:active { filter: brightness(.9); }
 .sidebar h2 { color: #a1aaaa; font-size: 11px; letter-spacing: 1.25px; text-transform: uppercase; margin: 17px 11px 8px; font-weight: 600; }
 .sidebar button { width: 100%; min-height: 39px; justify-content: start; padding: 0 11px; gap: 11px; font-size: 14px; text-align: left; font-weight: 500; color: #d6dbda; }
 .sidebar button:hover { background: #ffffff0c; }
-.sidebar .nav-item.active { color: var(--accent); background: var(--soft); box-shadow: inset 3px 0 var(--accent); border-radius: 2px 6px 6px 2px; }
 .sidebar button .icon { width: 18px; height: 18px; }
 #recent { padding-bottom: 12px; }
 .recent-row { position: relative; }
@@ -83,7 +83,7 @@ button:active { filter: brightness(.9); }
 .caption small { font-size: 12px; font-weight: 400; color: var(--muted); margin-top: 2px; }
 #go-playing { margin: auto 4px 0; width: auto; background: #ffffff08; border: 1px solid var(--rule); justify-content: center; min-height: 34px; }
 #open-search, #cancel-search, #search-count { display: none; }
-#workspace[data-section=album] .library { --gutter: 22px; }
+#workspace[data-section=album] .library, [data-section=singles] #content { --gutter: 22px; }
 .library { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .mast {
   position: relative; isolation: isolate; display: flex; align-items: center; gap: 12px;
@@ -91,9 +91,10 @@ button:active { filter: brightness(.9); }
   border-bottom: 1px solid var(--rule); background: linear-gradient(120deg,#252b2c8c,transparent);
 }
 :is([data-section=albums], [data-section=singles]) .mast {
-  background: linear-gradient(#242829,#1e2223 15%,#1b1f20 47%,var(--base) 53% 89%,#161a1b);
-  border-bottom-color: #0c0e0f;
-  box-shadow: inset 0 1px #ffffff30,inset 0 -1px #ffffff11,0 2px 4px #0004;
+  z-index: 1; /* Keep the lower shadow above scrolling album covers. */
+  background: linear-gradient(#15191a,#0d1011 58%,#080a0b);
+  border-bottom-color: #070a0b;
+  box-shadow: inset 0 2px 5px #0008,0 1px #ffffff26,0 2px 4px #0004;
 }
 .mast:not(.album) .headline { text-shadow: 0 1px 2px #000a; }
 .mast:not(.album) #track-count { color: #c4cecf; }
@@ -152,12 +153,22 @@ img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover
 .mast.album ~ #content { padding-top: 6px; }
 .virtual-folders { position: relative; margin-top: 9px; }
 .folder-card { display: flex; flex-direction: column; contain: layout style; }
-.folder-cover { position: relative; order: -1; }
+.folder-cover { position: relative; order: -1; container-type: inline-size; }
+/* Half-strength sleeve bevel. Scale the lip with the cover, below both buttons. */
+.folder-cover::after {
+  content: ""; position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  border-radius: 4px; opacity: .5;
+  background: linear-gradient(165deg,#ffffff09,transparent 24%);
+  box-shadow: 0 0 0 .45cqw #080a0da6, 0 .8cqw 0 #0c0e10, 0 1.2cqw 1.3cqw #0007,
+    inset 0 .68cqw .15cqw #ffffff73, inset .6cqw 0 .25cqw #ffffff29,
+    inset -.55cqw 0 .3cqw #0004, inset 0 -.8cqw .5cqw #0008;
+}
 /* The actual button spans the cover and caption so touch hit-testing never
    falls through a pseudo-element to the decorative image. */
 .folder-open { position: absolute; inset: 0 0 -54px; z-index: 2; text-align: left; display: block; }
 .folder-open:focus-visible { outline-offset: 2px; }
 .folder-art { pointer-events: none; width: 100%; box-shadow: 0 5px 12px #0003; }
+.folder-art img { transform: scale(1.01); }
 .folder-card[data-tone="1"] .folder-art { background: #584a3c; }
 .folder-card[data-tone="2"] .folder-art { background: #444051; }
 .folder-card[data-tone="3"] .folder-art { background: #394d44; }
@@ -175,8 +186,7 @@ img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover
 .track-row.stripe { background: #ffffff04; }
 .track-row:hover, .track-row:focus-within { background: #ffffff0d; }
 .track-row.current { background: var(--soft); color: var(--accent); }
-.track-title { text-align: left; font-size: 15px; letter-spacing: -.12px; width: 100%; height: 100%; min-width: 0; }
-.simple-track .track-title { font-size: 14px; }
+.track-title { text-align: left; font-size: 14px; letter-spacing: -.12px; width: 100%; height: 100%; min-width: 0; }
 .track-name { font-weight: 500; padding-right: 14px; }
 .track-number { color: #a0adae; font-size: 13px; font-variant-numeric: tabular-nums; }
 .current .track-name { font-weight: 650; }
@@ -191,13 +201,11 @@ img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover
 @keyframes pulse { to { transform: scaleY(.37); } }
 
 /* Singles keep filename punctuation and let the browser wrap at the available width. */
-[data-key=tracks] .track-title { min-height: 46px; height: auto; }
+[data-key=tracks] .track-title { min-height: var(--row-height); height: auto; }
 [data-key=tracks] .track-name {
   white-space: pre-wrap; overflow-wrap: anywhere; text-overflow: clip;
-  font-weight: 475; line-height: 20px; padding: 10px 8px 10px 0;
+  padding-block: 7px;
 }
-[data-key=tracks] .track-number { font-size: 12px; color: #95a1a5; }
-[data-key=tracks] .current .track-number { color: inherit; }
 
 /* A single persistent set of controls in both the console and expanded player. */
 .player-window {
@@ -216,6 +224,27 @@ img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover
   box-shadow: 0 2px 3px #0005,0 1px 0 #ffffff30,inset 0 1px #ffffff52;
 }
 .transport #play-toggle { background: linear-gradient(#c7ffac,#97d880); width: 48px; height: 48px; color: #192716; }
+/* Sink the face immediately, then let it spring back. Keep the hit area fixed. */
+.player-window:not(.expanded) .transport button:not(.mode-button) {
+  transition: box-shadow 145ms ease-out, filter 105ms ease-out;
+}
+.player-window:not(.expanded) .transport button:not(.mode-button):enabled:is(:active,.held) {
+  transition: none;
+  filter: brightness(.93);
+  box-shadow: 0 0 0 transparent, 0 1px 0 #ffffff38, inset 0 3px 5px #0009, inset 0 -1px 1px #ffffff40;
+}
+.player-window:not(.expanded) .transport #play-toggle:enabled:is(:active,.held) {
+  box-shadow: 0 0 0 transparent, 0 1px 0 #ffffff38, inset 0 4px 6px #18320dcc, inset 0 -2px 2px #edffce94;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .player-window:not(.expanded) .transport button:not(.mode-button) .icon {
+    transition: transform 175ms cubic-bezier(.2,1.65,.4,1);
+  }
+  .player-window:not(.expanded) .transport button:not(.mode-button):enabled:is(:active,.held) .icon {
+    transition: none;
+    transform: translateY(2px) scale(.94);
+  }
+}
 #play-toggle[data-playing=true] .play-glyph, #play-toggle:not([data-playing=true]) .pause-glyph { display: none; }
 .mode-button:not([aria-pressed=true]) { color: #c2cbcc; }
 .readout {
@@ -262,9 +291,32 @@ input[type=range]::-moz-range-thumb { width: 10px; height: 10px; border: 0; bord
   .transport button, .player-right button, #album-back, #viz-switch, .actions button, .sidebar button { min-height: 44px; min-width: 44px; }
 }
 @media (min-width: 701px) {
+  /* Extend the lists through the gutters without moving labels or folder grids. */
+  .mast.album ~ #content:has(.album-detail:first-child) { padding-top: 0; }
+  .album-detail, [data-key=tracks] { margin-inline: calc(-1 * var(--gutter)); }
+  .track-row { border-radius: 0; }
+  .table-head, .track-title { padding-inline: var(--gutter); border-radius: 0; }
+  .track-row.stripe:not(.current):not(:hover):not(:focus-within) { background: #ffffff07; }
+  .track-row.current {
+    background: linear-gradient(#354432,#2c392a);
+    box-shadow: inset 0 1px #ffffff15,inset 0 -1px #151d15;
+  }
+  /* Graphite selection spans the sidebar while icons stay aligned with Library. */
+  #collection-nav { margin-inline: calc(-1 * var(--sidebar-inset)); }
+  #collection-nav .nav-item {
+    padding-inline: calc(var(--sidebar-inset) + 11px); border-radius: 0;
+    text-shadow: 0 1px 1px #000a; transition: background-color 100ms, color 100ms;
+  }
+  #collection-nav .nav-item:hover { color: white; }
+  #collection-nav .nav-item.active {
+    color: white;
+    background: linear-gradient(#515859,#404748 46%,#383f40 51%,#323738);
+    box-shadow: inset 0 1px #ffffff3b,inset 0 -1px #fff1,0 1px #0c1011,0 -1px #101416,0 2px 4px #0003;
+  }
+  #collection-nav .nav-item.active .icon { color: var(--accent); }
   .sidebar button, .caption span, .track-row .track-name, #artist { font-weight: 400; }
   .sidebar h2, .sidebar .nav-item.active, .folder-name, .table-head,
-  .simple-track.current .track-name, .kicker, #play-folder, #now-title { font-weight: 500; }
+  .track-row.current .track-name, .kicker, #play-folder, #now-title { font-weight: 500; }
   h1 { font-weight: 500; }
   .album h1 { font-weight: 550; }
 }
@@ -347,14 +399,25 @@ input[type=range]::-moz-range-thumb { width: 10px; height: 10px; border: 0; bord
   }
   .album .headline { text-shadow: 0 1px 4px #081317cc; }
   .album .actions button:not(#play-folder) { background: #101a22bf; }
-  .mast:not(.album) #spectrum, #viz-switch { display: none; }
+  /* Keep the meter behind the title and count, fading under Singles controls. */
+  .mast:not(.album) #spectrum {
+    width: 100%; right: 0; opacity: .91;
+    mask-image: linear-gradient(90deg,transparent 2%,#0001 29%,#0003 42%,#000 65%);
+  }
+  [data-section=singles] .mast #spectrum {
+    mask-image: linear-gradient(90deg,transparent 2%,#0001 29%,#0003 42%,#000 65%,#000 calc(100% - 98px),#0001 calc(100% - 60px));
+  }
+  #viz-switch { display: none; }
   #content { padding-top: 0; }
   [data-section=albums] #content { padding-top: 13px; }
-  [data-section=singles] #content { padding-inline: 10px; padding-top: 3px; }
+  [data-section=singles] #content { --gutter: 10px; padding-top: 3px; }
   .virtual-folders { margin-top: 0; }
   .track-row { border-bottom: 1px solid var(--rule); }
-  .track-title, .simple-track .track-title { grid-template-columns: 41px minmax(0,1fr); font-size: 15.5px; }
+  .track-title { grid-template-columns: 41px minmax(0,1fr); font-size: 15.5px; }
   [data-key=tracks] .track-title { min-height: 45px; font-size: 14px; }
+  [data-key=tracks] .track-name { font-weight: 475; line-height: 20px; padding: 10px 8px 10px 0; }
+  [data-key=tracks] .track-number { font-size: 12px; color: #95a1a5; }
+  [data-key=tracks] .current .track-number { color: inherit; }
   .track-number { width: 36px; }
   .track-name { padding-right: 6px; }
   .track-row.stripe:not(.current) { background: none; }

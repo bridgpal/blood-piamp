@@ -72,17 +72,17 @@ priv fn card(mut p: Page, e: piamp.Entry, i: u64, style: str) {
 }
 
 // Use only filenames and folder labels here. Scrolling must never fetch per-file tags.
-priv fn row(mut p: Page, e: piamp.Entry, i: u64, number: u64, simple: bool, style: str, selected: bool) {
+priv fn row(mut p: Page, e: piamp.Entry, i: u64, number: u64, simple: bool, style: str, selected: bool, title: str) {
     let path = escape(e.path)
     let name = escape(e.name)
     let cls = if simple { "track-row simple-track" } else { "track-row" }
     let stripe = if number%2 == 0 { " stripe" } else { "" }
     let active = if selected { " current" } else { "" }
-    let title = piamp.label(e.name)
-    let index = if !simple && number < 10 { "0$number" } else { "$number" }
+    let index = if number < 10 { "0$number" } else { "$number" }
+    let description = if simple { "$index ${escape(title)}" } else { name.clone() }
     let meter = "<span class=\"track-number\"><span>$index</span><span class=\"equalizer\" aria-hidden=\"true\"><i></i><i></i><i></i><i></i></span></span>"
     p.group("row-$i", "class=\"$cls$stripe$active\" role=\"listitem\" data-key=\"row:$i:$path\" data-path=\"$path\" style=\"$style\"") { mut p =>
-        p.button(title, (200000+i).to_u32(), "class=\"track-title\" title=\"$name\" aria-label=\"Play $name\"", "$meter<span class=\"track-name\">", "</span>")
+        p.button(title, (200000+i).to_u32(), "class=\"track-title\" title=\"$name\" aria-label=\"Play $description\"", "$meter<span class=\"track-name\">", "</span>")
     }
 }
 
@@ -104,7 +104,7 @@ pub fn view_window(s: State) -> ViewWindow {
     let grid_rows = (s.folders.len()+columns-1)/columns
     let grid_height = grid_rows*card_height
     let row_height: u64 = if s.mobile { if album(s) { 45 } else { 46 } }
-        else if !album(s) { 46 } else if s.coarse { 44 } else { 35 }
+        else if s.coarse { 44 } else { 35 }
     let offset = if s.offset > grid_height { s.offset-grid_height } else { 0 }
     let folder_first = if s.offset/card_height > 2 { s.offset/card_height-2 } else { 0 }
     let folder_end = std.num.min<u64>(grid_rows, (s.offset+s.height)/card_height+3)
@@ -138,7 +138,8 @@ pub fn render(s: State) -> str {
             }
         }
         if !s.tracks.is_empty() {
-            page.group("tracks", if simple { "class=\"album-detail\" data-key=\"album-detail\"" } else { "data-key=\"tracks\"" }) { mut page =>
+            page.group("tracks", if simple { "class=\"album-detail\" data-key=\"album-detail\"" }
+                else { "data-key=\"tracks\" style=\"--row-height:${window.row_height}px\"" }) { mut page =>
                 if !simple {
                     page.raw("<div class=\"table-head\" aria-hidden=\"true\"><span>#</span><span>Filename</span></div>")
                 }
@@ -148,7 +149,10 @@ pub fn render(s: State) -> str {
                     for pos in window.track_first..window.track_end {
                         let i = s.tracks[pos]
                         let style = if simple { "position:absolute;left:0;right:0;top:${pos*window.row_height}px;height:${window.row_height}px" } else { "" }
-                        row(mut page, list[i], i, pos+1, simple, style, list[i].path == current_path)
+                        let number = if simple { i-s.first_track+1 } else { pos+1 }
+                        let title = if s.album_titles.is_empty() { piamp.label(list[i].name) }
+                            else { s.album_titles[number-1].clone() }
+                        row(mut page, list[i], i, number, simple, style, list[i].path == current_path, title)
                     }
                 }
             }

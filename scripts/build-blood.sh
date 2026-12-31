@@ -16,8 +16,9 @@ from pathlib import Path
 import hashlib
 out = Path('target/blood/web')
 host = out/'host.js'
-host.write_text(host.read_text().replace('/piamp.wasm', '/piamp.wasm?v='+hashlib.sha256((out/'piamp.wasm').read_bytes()).hexdigest()[:16]))
-html = Path('web/wasm/index.html').read_text()
+wasm_url = '/piamp.wasm?v='+hashlib.sha256((out/'piamp.wasm').read_bytes()).hexdigest()[:16]
+host.write_text(host.read_text().replace('/piamp.wasm', wasm_url))
+html = Path('web/wasm/index.html').read_text().replace('/piamp.wasm', wasm_url)
 for p in out.iterdir():
     if p.suffix in ('.css', '.js'):
         html = html.replace('"/'+p.name+'"', '"/'+p.name+'?v='+hashlib.sha256(p.read_bytes()).hexdigest()[:16]+'"')

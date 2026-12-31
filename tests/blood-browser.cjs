@@ -23,11 +23,32 @@ const base = process.env.PIAMP_TEST_URL || 'http://127.0.0.1:3031';
         if (album) {
           assert.equal(await page.locator('.table-head').count(), 0);
           assert.equal(await page.locator('#artist').innerText(), 'Artist 0');
-          assert.equal(await page.locator('.simple-track .track-number').first().textContent(), '1');
-          assert.ok(await page.locator('.simple-track .track-title').first().evaluate(row =>
-            Math.abs(row.getBoundingClientRect().right - row.querySelector('.track-name').getBoundingClientRect().right) < 1));
+          assert.equal(await page.locator('.simple-track .track-number').first().textContent(), '01');
+          assert.deepEqual(await page.locator('.simple-track .track-name').allTextContents(), ['Test 1', 'Test 2', 'Test 3']);
+          assert.equal(await page.locator('.simple-track .track-title').first().getAttribute('title'), 'Artist 0 - Album 0 - 01 - Test 1.wav');
         } else {
           assert.deepEqual(await page.locator('.table-head span').allTextContents(), ['#', 'Filename']);
+        }
+        const geometry = await page.locator('.track-row').first().evaluate(row => {
+          const panel = document.querySelector('#content');
+          const left = panel.getBoundingClientRect().left, right = left + panel.clientWidth;
+          const button = row.querySelector('.track-title').getBoundingClientRect();
+          const title = row.querySelector('.track-name').getBoundingClientRect();
+          return [button.left - left, right - button.right, title.left - left, right - title.right,
+            getComputedStyle(row).borderRadius, panel.scrollWidth - panel.clientWidth];
+        });
+        const inset = phone ? (album ? 12 : 10) : 22;
+        assert.deepEqual(geometry, phone ? [inset, inset, 41 + inset, inset, '4px', 0]
+          : [0, 0, 43 + inset, inset, '0px', 0]);
+        if (!phone) {
+          const sizing = await page.locator('.track-row').first().evaluate(row => {
+            const title = getComputedStyle(row.querySelector('.track-name'));
+            const number = getComputedStyle(row.querySelector('.track-number'));
+            return [row.offsetHeight, title.fontSize, number.fontSize,
+              Number(row.closest('.tracks-section').dataset.size || row.offsetHeight)];
+          });
+          const height = viewport.width === 768 ? 44 : 35;
+          assert.deepEqual(sizing, [height, '14px', '13px', height]);
         }
       };
       const finishTrack = async () => {
@@ -59,6 +80,24 @@ const base = process.env.PIAMP_TEST_URL || 'http://127.0.0.1:3031';
       };
       page.on('pageerror', error => errors.push(error.message));
       await page.addInitScript(() => {
+        const stream = WebAssembly.instantiateStreaming;
+        window.streams = 0;
+        WebAssembly.instantiateStreaming = (...args) => { window.streams++; return stream(...args); };
+        window.colorSamples = 0;
+        const readPixels = CanvasRenderingContext2D.prototype.getImageData;
+        CanvasRenderingContext2D.prototype.getImageData = function(...args) {
+          if (this.canvas.width === 8 && this.canvas.height === 8) window.colorSamples++;
+          return readPixels.apply(this, args);
+        };
+        // Keep the browser's real Media Session, and expose the callbacks for remote commands.
+        const session = navigator.mediaSession;
+        const register = session.setActionHandler.bind(session);
+        window.mediaActions = {};
+        session.setActionHandler = (name, callback) => {
+          register(name, callback);
+          if (callback) window.mediaActions[name] = callback;
+          else delete window.mediaActions[name];
+        };
         window.audioSources = 0;
         if (window.AudioContext) {
           const original = AudioContext.prototype.createMediaElementSource;
@@ -68,15 +107,73 @@ const base = process.env.PIAMP_TEST_URL || 'http://127.0.0.1:3031';
       await page.goto(base);
       assert.equal(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), viewport.width <= 768);
       await page.locator('.folder-card').first().waitFor();
+      const wasm = await page.evaluate(() => ({
+        preload: document.querySelector('link[rel=preload][type="application/wasm"]').href,
+        streams: window.streams,
+        root: performance.getEntriesByName(new URL('/api/library?path=', location.href).href).map(r => r.initiatorType),
+        loads: performance.getEntriesByType('resource').filter(r => new URL(r.name).pathname === '/piamp.wasm')
+          .map(r => [r.name, r.initiatorType]),
+      }));
+      assert.match(wasm.preload, /\/piamp\.wasm\?v=[0-9a-f]{16}$/);
+      assert.deepEqual(wasm.loads, [[wasm.preload, 'link']]);
+      assert.equal(wasm.streams, 1);
+      assert.deepEqual(wasm.root, ['link']);
       const albumGap = () => page.locator('.folder-art').first().evaluate(cover =>
         cover.getBoundingClientRect().top - document.querySelector('.mast').getBoundingClientRect().bottom);
+      const checkCollectionSpectrum = async () => {
+        assert.ok(await page.locator('.mast').evaluate((header, phone) => {
+          const canvas = header.querySelector('#spectrum');
+          const rect = canvas.getBoundingClientRect(), box = header.getBoundingClientRect();
+          return getComputedStyle(header).backgroundImage.includes('rgb(13, 16, 17)') &&
+            rect.width > 0 && rect.height > 0 && getComputedStyle(canvas).pointerEvents === 'none' &&
+            (!phone || (rect.left === box.left && rect.right === box.right && rect.height === box.height));
+        }, phone), 'Carbon collection header with a full-width phone spectrum');
+      };
+      await checkCollectionSpectrum();
       assert.equal(await albumGap(), phone ? 13 : 19);
+      if ([390, 1120].includes(viewport.width)) {
+        // Sample just below the header, where the first cover scrolls under its shadow.
+        await page.locator('.folder-art img').first().evaluate(img => img.decode());
+        const content = page.locator('#content');
+        await content.evaluate(el => el.scrollTop = 68);
+        const header = await page.locator('.mast').boundingBox();
+        const clip = {x: header.x + 60, y: header.y + header.height, width: 48, height: 5};
+        const edge = await page.screenshot({clip});
+        const override = await page.addStyleTag({content: '.mast { box-shadow: none !important; }'});
+        const plain = await page.screenshot({clip});
+        await override.evaluate(el => el.remove());
+        assert.ok(!edge.equals(plain), 'header shadow paints over scrolled artwork');
+        assert.ok(await page.evaluate(({x, y}) =>
+          !!document.elementFromPoint(x, y + 1).closest('.folder-open'), clip),
+          'the first visible pixels of the cover are clickable');
+        await content.evaluate(el => el.scrollTop = 0);
+      }
+      const coverScale = await page.locator('.folder-art').first().evaluate(art =>
+        art.querySelector('img').getBoundingClientRect().width / art.getBoundingClientRect().width);
+      assert.ok(Math.abs(coverScale - 1.01) < .001);
+      assert.ok(await page.locator('.folder-cover').first().evaluate(cover => {
+        const bevel = getComputedStyle(cover, '::after');
+        return bevel.opacity === '0.5' && bevel.pointerEvents === 'none' && bevel.boxShadow.includes('inset');
+      }), 'the half-strength bevel leaves the cover and Play targets accessible');
+      const heldControls = await page.locator('.transport button').evaluateAll(buttons => {
+        const held = [];
+        for (const button of buttons) {
+          const init = {pointerType: 'touch', isPrimary: true};
+          button.dispatchEvent(new PointerEvent('pointerdown', init));
+          if (button.classList.contains('held')) held.push(button.id);
+          button.dispatchEvent(new PointerEvent('pointercancel', init));
+        }
+        return held;
+      });
+      assert.deepEqual(heldControls, ['previous', 'play-toggle', 'next']);
+      assert.equal(await page.locator('.transport .held').count(), 0);
       const welcomeDot = () => page.locator('#expand').evaluate(el => getComputedStyle(el, '::before').content !== 'none');
       assert.equal(await page.locator('#now-title').textContent(), 'Welcome to PiAmp');
       assert.ok(await page.locator('#now-title').evaluate(el => el.scrollWidth <= el.clientWidth));
       assert.ok(await welcomeDot());
       await page.locator('[data-path="Singles"].nav-item').click();
       await page.locator('.track-row').first().waitFor();
+      await checkCollectionSpectrum();
       assert.equal(await page.locator('.track-row img').count(), 0);
       await noQueue();
       assert.deepEqual((await page.evaluate(inspectUiGeometry)).errors, []);
@@ -89,6 +186,8 @@ const base = process.env.PIAMP_TEST_URL || 'http://127.0.0.1:3031';
       assert.equal(await page.locator('#now-art').isVisible(), false);
       await checkTrackList();
       assert.equal(await page.locator('#duration').textContent(), '0:30');
+      assert.deepEqual(await page.evaluate(() => Object.keys(window.mediaActions).sort()),
+        ['pause', 'play', 'seekbackward', 'seekforward', 'seekto', 'stop']);
       await page.locator('#now-title').click();
       assert.equal(await page.locator('#playing-sleeve').isVisible(), false);
       assert.equal(await page.locator('#player-spectrum').isVisible(), true);
@@ -189,24 +288,52 @@ const base = process.env.PIAMP_TEST_URL || 'http://127.0.0.1:3031';
       await page.waitForFunction(() => document.querySelector('audio').currentTime > .1);
       assert.deepEqual(await savedRecent(), [albumPath(0)]);
       if (!phone) assert.deepEqual(await recentPaths(), [albumPath(0)]);
+      assert.deepEqual(await page.evaluate(() => Object.keys(window.mediaActions).sort()),
+        ['nexttrack', 'pause', 'play', 'previoustrack', 'seekto', 'stop']);
+      const remote = (action, seekTime) => page.evaluate(({action, seekTime}) =>
+        window.mediaActions[action]({action, seekTime}), {action, seekTime});
+      const coverImage = await page.locator('#now-art img').elementHandle();
+      await page.evaluate(() => {
+        window.coverChanges = 0;
+        const observer = new MutationObserver(records => { window.coverChanges += records.length; });
+        observer.observe(document.querySelector('#playing-sleeve'), {attributeFilter: ['hidden']});
+        observer.observe(document.querySelector('#large-image'), {attributeFilter: ['src']});
+      });
+      await remote('nexttrack');
+      await page.waitForFunction(() => navigator.mediaSession.metadata.title.includes('Test 2') &&
+        document.querySelector('audio').currentTime > .1);
+      await remote('pause');
+      await remote('seekto', 12);
+      await page.waitForFunction(() => {
+        const a = document.querySelector('audio');
+        return a.paused && !a.seeking && Math.abs(a.currentTime - 12) < .1;
+      });
+      await remote('play');
+      await page.waitForFunction(() => document.querySelector('audio').currentTime > 12.1);
+      await remote('previoustrack');
+      await page.waitForFunction(() => navigator.mediaSession.metadata.title.includes('Test 1') &&
+        document.querySelector('audio').currentTime > .1);
       await page.locator('#now-art').click();
       assert.equal(await page.locator('.expanded .up-next, #play-next').count(), 0);
       assert.equal(await page.locator('.expanded #next').isVisible(), true);
       assert.match(await page.locator('#track-destination').innerText(), /^View album · Album 0/);
       await page.locator('#playing-sleeve').waitFor();
+      assert.ok(await coverImage.evaluate(img => img === document.querySelector('#now-art img') &&
+        navigator.mediaSession.metadata.artwork[0].src === img.src));
+      assert.deepEqual(await page.evaluate(() => [window.colorSamples, window.coverChanges]), [1, 0]);
       assert.deepEqual((await page.evaluate(inspectUiGeometry)).errors, []);
       await page.locator('#collapse').click();
       await noQueue();
       await page.locator('.track-title').first().focus();
       await page.keyboard.press('k');
-      assert.match(await page.locator('#now-title').textContent(), /02 Test/);
+      assert.match(await page.locator('#now-title').textContent(), /Test 2/);
       assert.equal(await page.locator('.track-row.current .track-title').evaluate(el => el === document.activeElement), true);
       assert.equal(await page.locator('.track-row.current').count(), 1);
       await finishTrack();
-      await page.waitForFunction(() => document.querySelector('#now-title').textContent.includes('03 Test'));
+      await page.waitForFunction(() => document.querySelector('#now-title').textContent.includes('Test 3'));
       await finishTrack();
       await page.waitForFunction(() => document.querySelector('audio').ended);
-      assert.match(await page.locator('#now-title').textContent(), /03 Test/);
+      assert.match(await page.locator('#now-title').textContent(), /Test 3/);
       await page.locator('.track-title').first().click();
       await page.locator('#album-back').click();
       await page.locator('.folder-card').first().waitFor();
@@ -217,6 +344,7 @@ const base = process.env.PIAMP_TEST_URL || 'http://127.0.0.1:3031';
       await page.locator(openPlayer).click();
       await page.locator('#show-track').waitFor();
       await page.keyboard.press('Escape');
+      await page.locator('#expand').waitFor();
       assert.equal(await page.locator(openPlayer).evaluate(el => el === document.activeElement), true);
       assert.equal(await page.locator('#content').evaluate(el => el.scrollTop), scroll);
       await page.locator('#now-art').click();
@@ -297,6 +425,8 @@ const base = process.env.PIAMP_TEST_URL || 'http://127.0.0.1:3031';
         const history = [albumPath(1), albumPath(0), albumPath(2)];
         await page.evaluate(paths => localStorage.setItem('piamp:recent', JSON.stringify(paths)), history);
         await page.reload();
+        await page.locator('.simple-track').first().waitFor();
+        await page.locator('#album-back').click();
         await page.locator('.folder-card').first().waitFor();
         const older = page.locator('.recent-row [data-path]').nth(1);
         await older.click();
@@ -312,6 +442,8 @@ const base = process.env.PIAMP_TEST_URL || 'http://127.0.0.1:3031';
           const full = [1, 2, 3, 4, 5].map(albumPath);
           await page.evaluate(paths => localStorage.setItem('piamp:recent', JSON.stringify(paths)), full);
           await page.reload();
+          await page.locator('.simple-track').first().waitFor();
+          await page.locator('#album-back').click();
           await page.locator('.folder-open').first().click();
           await page.locator('.simple-track').first().waitFor();
           await page.route('**/api/audio?*', route => route.abort(), {times: 2});
@@ -331,6 +463,189 @@ const base = process.env.PIAMP_TEST_URL || 'http://127.0.0.1:3031';
       console.log(JSON.stringify({viewport: viewport.width, checks: 'playback, seeking, pause, single stop, virtual scroll, search clear, album sequencing, focus, saved scroll, shared analyser passed'}));
       await page.close();
     }
+    // A generic Wasm MIME type must still boot using the existing response.
+    {
+      const page = await browser.newPage();
+      let loads = 0;
+      await page.route('**/piamp.wasm?*', async route => {
+        loads++;
+        await route.fulfill({response: await route.fetch(), contentType: 'application/octet-stream'});
+      });
+      await page.goto(base);
+      await page.locator('.folder-card').first().waitFor();
+      assert.equal(loads, 1);
+      await page.close();
+    }
+    // A missing folder cover must leave per-track artwork independent.
+    {
+      const page = await browser.newPage();
+      await page.route('**/api/cover?*', route => route.fulfill({status: 404}));
+      await page.route('**/api/track-art?*', route => route.fulfill({
+        path: require('node:path').join(__dirname, '../web/icon-192.png'), contentType: 'image/png',
+      }));
+      await page.goto(base);
+      await page.locator('.folder-open').first().click();
+      for (const i of [0, 1]) {
+        await page.locator('.track-title').nth(i).click();
+        await page.waitForFunction(n => {
+          const img = document.querySelector('#now-art img');
+          return img && new URL(img.src).pathname === '/api/track-art' &&
+            new URL(img.src).searchParams.get('path').endsWith('Test ' + n + '.wav') &&
+            navigator.mediaSession.metadata.artwork[0]?.src === img.src;
+        }, i + 1);
+      }
+      await page.locator('[data-path="Singles"].nav-item').click();
+      await page.locator('[data-section=singles] .track-title').first().click();
+      assert.equal(await page.locator('#now-art img, #large-image[src]').count(), 0);
+      assert.equal(await page.evaluate(() => navigator.mediaSession.metadata.artwork.length), 0);
+      await page.close();
+    }
+    // Real session history traversal must never replay a play command.
+    for (const width of [390, 1120]) {
+      const page = await browser.newPage({viewport: {width, height: 760}, isMobile: width < 700, hasTouch: width < 700});
+      const errors = [];
+      page.on('pageerror', error => errors.push(error.message));
+      const el = selector => page.locator(selector).first();
+      const grid = () => el('.folder-open').waitFor();
+      const album = () => el('.simple-track').waitFor();
+      const singles = () => el('[data-section=singles] .track-row').waitFor();
+      const top = () => el('#content').evaluate(n => n.scrollTop);
+      const query = async value => {
+        if (!await el('#search').isVisible()) await el('#open-search').click();
+        await el('#search').fill(value);
+      };
+      await page.goto(base);
+      await grid();
+      const initial = await page.evaluate(() => history.length);
+      const url = page.url();
+      await query('Artist 1');
+      await el('#content').evaluate(n => n.scrollTop = 1700);
+      await page.waitForFunction(() => document.querySelector('.folder-open').title !== 'Artist 1 - Album 1');
+      const offset = await top();
+      await el('[data-path="Singles"].nav-item').click();
+      await singles();
+      await query('Test silence');
+      await el('.track-title').click();
+      await page.waitForFunction(() => document.querySelector('audio').currentTime > .1);
+      const source = await el('audio').evaluate(a => a.currentSrc);
+      await el('[data-path="Albums"].nav-item').click();
+      await grid();
+      await query('Album 0');
+      await el('.folder-open').click();
+      await album();
+      assert.equal(await page.evaluate(() => history.length), initial + 3);
+      await el('#expand').click();
+      await page.goBack();
+      await el('#expand').waitFor();
+      await album();
+      await page.goForward();
+      await el('#collapse').waitFor();
+      await el('#collapse').click();
+      await el('#expand').waitFor();
+      await page.goBack();
+      await grid();
+      assert.equal(await el('#search').inputValue(), 'Album 0');
+      await page.goBack();
+      await singles();
+      assert.equal(await el('#search').inputValue(), 'Test silence');
+      await page.goBack();
+      await grid();
+      assert.equal(await el('#search').inputValue(), 'Artist 1');
+      assert.ok(Math.abs(await top() - offset) < 2);
+      await page.goForward();
+      await singles();
+      await page.goForward();
+      await grid();
+      assert.equal(await el('#search').inputValue(), 'Album 0');
+      await page.goForward();
+      await album();
+      await el('#album-back').click();
+      await grid();
+      await page.goForward();
+      await album();
+      assert.equal(page.url(), url);
+      assert.ok(await el('audio').evaluate((a, src) => !a.paused && a.currentSrc === src && a.currentTime > .1, source));
+      await page.reload();
+      await album();
+      assert.ok(await el('audio').evaluate(a => a.paused && !a.currentSrc));
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+    // Back out of a cover's Play action before the folder resolves. Forward
+    // may reuse the pending request but must only open the folder.
+    const slow = await browser.newPage();
+    await slow.goto(base);
+    const cover = slow.locator('.folder-open').first();
+    await cover.hover();
+    let release;
+    const delayed = new Promise(resolve => { release = resolve; });
+    await slow.route('**/api/library?path=Albums%2F*', async route => {
+      await delayed;
+      await route.continue();
+    });
+    await slow.locator('.album-play').first().click();
+    await slow.locator('.loading').waitFor();
+    await slow.goBack();
+    await cover.waitFor();
+    await slow.goForward();
+    await slow.locator('.loading').waitFor();
+    release();
+    await slow.locator('.simple-track').first().waitFor();
+    assert.ok(await slow.locator('audio').evaluate(a => a.paused && !a.src));
+    await slow.close();
+    console.log('Back and Forward restored individual visits, searches, scroll and Now Playing without changing audio');
+    // The list is complete before any tag requests. Pause the first two
+    // responses and deliver them out of order while the player is expanded.
+    const labels = await browser.newPage({viewport: {width: 390, height: 806}, isMobile: true, hasTouch: true});
+    const pendingTags = [];
+    await labels.route('**/api/metadata?*', route => { pendingTags.push(route); });
+    await labels.goto(base);
+    await labels.locator('.folder-open').first().click();
+    const names = labels.locator('.simple-track .track-name');
+    await names.first().waitFor();
+    assert.deepEqual(await names.allTextContents(), ['Test 1', 'Test 2', 'Test 3']);
+    assert.equal(pendingTags.length, 0);
+    // Skip a track with its first audio range stalled. The player must not
+    // compete for that range or fetch the skipped song's details later.
+    await labels.locator('#album-image').waitFor();
+    const playerCovers = [];
+    labels.on('request', req => { if (req.url().includes('/api/cover?')) playerCovers.push(req.url()); });
+    let skipped;
+    await labels.route('**/api/audio?*', route => { skipped = route; }, {times: 1});
+    const stalled = labels.waitForRequest('**/api/audio?*');
+    await labels.locator('.simple-track .track-title').nth(2).click();
+    await stalled;
+    assert.equal(await labels.locator('#now-title').textContent(), 'Test 3');
+    assert.equal(pendingTags.length, 0);
+    assert.equal(playerCovers.length, 0);
+    const start = async index => {
+      const request = labels.waitForRequest('**/api/metadata?*');
+      await labels.locator('.simple-track .track-title').nth(index).click();
+      assert.ok(new URL((await request).url()).searchParams.get('path').endsWith('Test ' + (index+1) + '.wav'));
+      await labels.waitForFunction(() => document.querySelector('audio').currentTime > .12);
+      assert.equal(await labels.locator('#now-title').textContent(), 'Test ' + (index+1));
+      assert.equal(await labels.locator('#now-subtitle').textContent(), 'Artist 0');
+    };
+    await start(0);
+    await skipped.abort();
+    await start(1);
+    assert.equal(pendingTags.length, 2);
+    await labels.locator('#expand').click();
+    await labels.locator('#collapse').waitFor();
+    assert.equal(await labels.locator('#now-title').textContent(), 'Test 2');
+    await pendingTags[1].fulfill({json: {title:'Tagged second', artist:'Guest', album:'Tagged album'}});
+    await labels.waitForFunction(() => document.querySelector('#now-title').textContent === 'Tagged second');
+    const late = labels.waitForEvent('requestfinished', req => req.url() === pendingTags[0].request().url());
+    await pendingTags[0].fulfill({json:{title:'Stale first', artist:'Wrong'}});
+    await late;
+    await labels.locator('#collapse').click();
+    assert.equal(await labels.locator('#now-title').textContent(), 'Tagged second');
+    assert.equal(await labels.locator('#now-subtitle').textContent(), 'Guest');
+    assert.equal(await labels.evaluate(() => navigator.mediaSession.metadata.title), 'Tagged second');
+    assert.deepEqual(await names.allTextContents(), ['Test 1', 'Test 2', 'Test 3']);
+    await labels.close();
+    console.log('Filename labels, immediate audio, on-demand tags and late response protection passed');
+
     // A bad response must not be mistaken for an empty folder or a bad track.
     const recovery = await browser.newPage();
     const failures = [];
@@ -449,6 +764,7 @@ const base = process.env.PIAMP_TEST_URL || 'http://127.0.0.1:3031';
     await wide.locator('.expanded #now-subtitle').waitFor();
     assert.equal((await wide.locator('.player-window').boundingBox()).height, 537);
     await wide.locator('#collapse').click();
+    await wide.locator('#expand').waitFor();
     assert.equal((await wide.locator('.player-window').boundingBox()).height, 115);
     await wide.close();
     console.log('Wide touch player fits changing safe-area insets');

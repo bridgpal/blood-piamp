@@ -21,7 +21,7 @@ for i in range(300):
     album.mkdir()
     shutil.copyfile(Path(__file__).resolve().parents[1] / "web/icon-192.png", album / "folder.png")
 for i in range(1, 4):
-    (root / "Albums/Artist 0 - Album 0" / f"{i:02} Test.wav").write_bytes(first.read_bytes())
+    (root / "Albums/Artist 0 - Album 0" / f"Artist 0 - Album 0 - {i:02} - Test {i}.wav").write_bytes(first.read_bytes())
 (root / "Singles/._hidden.mp3").touch()
 (root / "Other/private.mp3").touch()
 print(root)

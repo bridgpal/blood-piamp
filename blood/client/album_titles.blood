@@ -1,0 +1,37 @@
+namespace piamp.client
+
+// Infer the numbering field from the first two tracks, then require the
+// entire unfiltered sequence to agree.
+// A numeric artist, album or song title can itself contain " - ".
+pub fn album_titles(path: str, tracks: [piamp.Entry]) -> Vec<str> {
+    if tracks.is_empty() { return [] }
+
+    let prefix = ""
+    if tracks.len() == 1 {
+        // Without a second filename, only trust the exact album folder.
+        let parts = path.split("/")
+        prefix = "${parts[parts.len()-1]} - "
+    } else {
+        let a = tracks[0].name.split(" - ")
+        let b = tracks[1].name.split(" - ")
+        for i in 0..std.num.min<u64>(a.len(), b.len()) {
+            if a[i] != b[i] { break }
+            prefix.push(a[i])
+            prefix.push(" - ")
+        }
+    }
+
+    let titles: Vec<str> = []
+    for i in 0..tracks.len() {
+        if tracks[i].kind != "track" { return [] }
+        let number = i+1
+        let stem = piamp.label(tracks[i].name)
+        let lead = "$prefix$number - "
+        if number < 10 && stem.starts_with("${prefix}0$number - ") { lead = "${prefix}0$number - " }
+        if !stem.starts_with(lead) { return [] }
+        let title = stem[lead.len()..stem.len()].trim()
+        if title.is_empty() { return [] }
+        titles.push(move title)
+    }
+    titles
+}

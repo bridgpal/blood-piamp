@@ -18,12 +18,26 @@ test "an unavailable listing is distinct from a successfully loaded empty folder
     assert empty.listed && empty.html.is_some()
 }
 
+test "a browser visit restores its own filter and offset through a pending load" {
+    let s = State {}
+    ready(mut s, "Singles", [track("first.mp3", "Singles/first.mp3")])
+    let _ = update(mut s, Event { kind: "message", value: 200000 })
+    let _ = update(mut s, Event { kind: "search", text: "first" })
+    let _ = update(mut s, Event { kind: "navigate", text: "Albums" })
+    let visit = update(mut s, Event { kind: "navigate", text: "Singles", saved: .Some(SavedView { query: "second", offset: 420 }) })
+    let _ = update(mut s, Event { kind: "viewport", offset: 0 })
+    let listing = lib("Singles", [track("first.mp3", "Singles/first.mp3"), track("second.mp3", "Singles/second.mp3")])
+    let result = update(mut s, Event { kind: "library", token: visit.token, library: .Some(listing) })
+    assert result.query == "second" && result.scroll == .Some(420) && result.tracks == 1
+    assert result.playback.is_none() && result.selected == "Singles/first.mp3"
+}
+
 test "direct singles stop at end unless repeat is enabled" {
     let s = State {}
     ready(mut s, "Singles", [track("direct.mp3", "Singles/direct.mp3")])
     let r = update(mut s, Event { kind: "message", value: 200000 })
     assert r.playback.is_some()
-    assert s.playlist.len() == 1 && s.single
+    assert s.playlist.len() == 1 && s.single && !r.can_step
     assert update(mut s, Event { kind: "ended" }).control == "stop"
     let _ = update(mut s, Event { kind: "repeat" })
     assert update(mut s, Event { kind: "ended" }).playback.is_some()
@@ -37,7 +51,7 @@ test "stale navigation and folder play cannot replace a newer choice" {
     assert s.library.is_none()
     ready(mut s, "Singles", [track("new.mp3", "Singles/new.mp3")])
     let _ = update(mut s, Event { kind: "message", value: 200000 })
-    let r = update(mut s, Event { kind: "folder_play", token: 0, library: .Some(lib("Albums", [track("old.mp3", "Albums/old.mp3")])) })
+    let r = update(mut s, Event { kind: "folder_play", token: 0, text: "Singles" })
     assert r.playback.is_none()
     assert current(s).unwrap_or(track("", "")).path == "Singles/new.mp3"
 }
@@ -71,7 +85,7 @@ test "Play all uses a temporary playlist and shuffle visits each track once" {
     let s = State {}
     ready(mut s, "Singles", [track("a.mp3", "Singles/a.mp3"), track("b.mp3", "Singles/b.mp3"), track("c.mp3", "Singles/c.mp3")])
     let first = update(mut s, Event { kind: "play_all" })
-    assert first.playback.is_some() && s.playlist.len() == 3 && !s.single
+    assert first.playback.is_some() && first.can_step && s.playlist.len() == 3 && !s.single
     let _ = update(mut s, Event { kind: "shuffle" })
     let visited: Set<str> = Set.new()
     let _ = visited.insert(current(s).unwrap_or(track("", "")).path.clone())
@@ -91,7 +105,7 @@ test "folder bookmarks survive overlapping loading screens and a new navigation 
     assert pending.load_play == .Some("Albums/Album")
     let back = update(mut s, Event { kind: "navigate", text: "Albums" })
     assert back.scroll == .Some(1800)
-    let r = update(mut s, Event { kind: "folder_play", token: pending.play_token, library: .Some(lib("Albums/Album", [track("old.mp3", "Albums/Album/old.mp3")])) })
+    let r = update(mut s, Event { kind: "folder_play", token: pending.play_token, text: "Albums/Album" })
     assert r.playback.is_none()
 }
 
@@ -126,7 +140,9 @@ test "a song found through album search continues in album order to the end" {
 test "cover playback starts the album and stops at the end" {
     let s = State {}
     let items: Vec<piamp.Entry> = [track("a.mp3", "Albums/Test/a.mp3"), track("b.mp3", "Albums/Test/b.mp3")]
-    let started = update(mut s, Event { kind: "folder_play", library: .Some(lib("Albums/Test", items)) })
+    ready(mut s, "Albums/Test", items)
+    let _ = update(mut s, Event { kind: "search", text: "b.mp3" })
+    let started = update(mut s, Event { kind: "folder_play", text: "Albums/Test", token: s.choice })
     assert started.selected == "Albums/Test/a.mp3"
     assert update(mut s, Event { kind: "ended" }).selected == "Albums/Test/b.mp3"
     assert update(mut s, Event { kind: "ended" }).control == "stop"
@@ -142,4 +158,74 @@ test "Singles keep the whole escaped filename stem, including numeric prefixes" 
     assert html.contains(">Tío &amp; Co - &lt;Day&gt;</span>")
     assert !html.contains("track-artist") && !html.contains("track-time")
     assert html.contains(">001 - Intro</span>")
+}
+
+test "album labels follow the full sequence through filtering, folder play and navigation" {
+    let s = State {}
+    let path = "Albums/704 - 704"
+    ready(mut s, path, [
+        piamp.Entry { kind: "folder", name: "Art", path: "$path/Art" },
+        track("704 - 704 - 01 - North Pier.mp3", "$path/704 - 704 - 01 - North Pier.mp3"),
+        track("704 - 704 - 02 - Low Tide - Live & <More>.flac", "$path/704 - 704 - 02 - Low Tide - Live & <More>.flac")
+    ])
+    assert s.album_titles.len() == 2
+    let _ = update(mut s, Event { kind: "search", text: "704 - 02" })
+    assert s.tracks.len() == 1
+    let html = render(s)
+    assert html.contains(">02</span>") && html.contains(">Low Tide - Live &amp; &lt;More&gt;</span>")
+    assert html.contains("title=\"704 - 704 - 02 - Low Tide - Live &amp; &lt;More&gt;.flac\"")
+    let row = update(mut s, Event { kind: "message", value: 200002 })
+    assert row.playback_title == "Low Tide - Live & <More>"
+    assert row.selected == "$path/704 - 704 - 02 - Low Tide - Live & <More>.flac"
+    let token = s.choice
+    let cover = update(mut s, Event { kind: "folder_play", text: path, token })
+    assert cover.playback_title == "North Pier"
+    ready(mut s, "Singles", [track("01 - Alone.wav", "Singles/01 - Alone.wav")])
+    assert update(mut s, Event { kind: "ended" }).playback_title == "Low Tide - Live & <More>"
+    assert update(mut s, Event { kind: "previous" }).playback_title == "North Pier"
+    assert update(mut s, Event { kind: "message", value: 200000 }).playback_title.is_empty()
+}
+
+test "accept consistent alternate prefixes and preserve punctuation and numeric titles" {
+    let s = State {}
+    ready(mut s, "Albums/Test", [
+        track("Été - 1 - 1999.mp3", "Albums/Test/a.mp3"),
+        track("Été - 2 - A.B. (feat. K).wav", "Albums/Test/b.wav")
+    ])
+    assert s.album_titles.len() == 2
+    assert s.album_titles[0] == "1999" && s.album_titles[1] == "A.B. (feat. K)"
+    ready(mut s, "Albums/Test", [track("01 - A.mp3", "Albums/Test/a.mp3"), track("02 - B.mp3", "Albums/Test/b.mp3")])
+    assert s.album_titles.len() == 2 && s.album_titles[1] == "B"
+    ready(mut s, "Albums/Test", [track("Test - 01 - Only.mp3", "Albums/Test/a.mp3")])
+    assert s.album_titles.len() == 1 && s.album_titles[0] == "Only"
+}
+
+test "ambiguous numbering or inconsistent prefixes keep every original stem" {
+    let s = State {}
+    for second in ["Test - 03 - Gap.wav", "Other - 02 - Mixed.wav", "Test - 01 - Again.wav", "Test - 02 - .wav", "Bonus.wav"] {
+        ready(mut s, "Albums/Test", [
+            track("Test - 01 - First.wav", "Albums/Test/a.wav"), track(second, "Albums/Test/b.wav")
+        ])
+        assert s.album_titles.is_empty()
+        assert render(s).contains(">Test - 01 - First</span>")
+        assert update(mut s, Event { kind: "play_all" }).playback_title.is_empty()
+    }
+    ready(mut s, "Albums/Test", [track("1 - Unknown.wav", "Albums/Test/a.wav")])
+    assert s.album_titles.is_empty()
+}
+
+test "double digit track numbers and a late mismatch apply to the whole album" {
+    let s = State {}
+    let items: Vec<piamp.Entry> = []
+    for i in 1..13 {
+        let n = if i < 10 { "0$i" } else { "$i" }
+        items.push(track("Artist - Album - $n - Song $i.wav", "Albums/Artist - Album/$i.wav"))
+    }
+    ready(mut s, "Albums/Artist - Album", items)
+    assert s.album_titles.len() == 12 && s.album_titles[9] == "Song 10"
+    items.push(track("Bonus.wav", "Albums/Artist - Album/Bonus.wav"))
+    ready(mut s, "Albums/Artist - Album", items)
+    assert s.album_titles.is_empty()
+    let _ = update(mut s, Event { kind: "search", text: "Song 10" })
+    assert render(s).contains(">10</span>") && render(s).contains(">Artist - Album - 10 - Song 10</span>")
 }

@@ -12,7 +12,8 @@ function fixture({ supported = true, metadata = true, position = true, reject = 
     playbackState: 'none', metadata: null,
     setActionHandler(name, fn) {
       if (reject.includes(name)) throw new Error('Unsupported action');
-      actions.set(name, fn);
+      if (fn === null) actions.delete(name);
+      else actions.set(name, fn);
     },
   };
   if (position) session.setPositionState = state => positions.push(state ? JSON.parse(JSON.stringify(state)) : null);
@@ -24,7 +25,7 @@ function fixture({ supported = true, metadata = true, position = true, reject = 
   const handlers = Object.fromEntries(['play', 'pause', 'previoustrack', 'nexttrack', 'stop'].map(name => [name, () => calls.push(name)]));
   const bridge = context.createMediaSession(audio, handlers);
   const emit = name => audio.dispatchEvent(new Event(name));
-  const track = () => bridge.setTrack({ title: 'Filename', artist: '', album: 'Folder', artwork: [] });
+  const track = (canStep = true) => bridge.setTrack({ title: 'Filename', artist: '', album: 'Folder', artwork: [] }, canStep);
   const load = () => { audio.duration = 120; emit('loadedmetadata'); };
   return { audio, session, actions, positions, calls, bridge, emit, track, load };
 }
@@ -60,8 +61,7 @@ test('playback, buffering, pause and end report state and a bounded timeline', (
 
 test('scrubbing clamps to the track and uses accurate seeking for the final action', () => {
   const f = fixture(); f.track();
-  f.actions.get('seekto')({ seekTime: 50 });
-  assert.equal(f.audio.currentTime, 0, 'do not seek until metadata is ready');
+  assert.ok(!f.actions.has('seekto'), 'do not offer scrubbing until metadata is ready');
   f.load();
   const fast = []; f.audio.fastSeek = time => { fast.push(time); f.audio.currentTime = time; };
   f.actions.get('seekto')({ seekTime: 60, fastSeek: true });
@@ -74,25 +74,37 @@ test('scrubbing clamps to the track and uses accurate seeking for the final acti
   f.actions.get('seekto')({ seekTime: NaN }); assert.equal(f.audio.currentTime, 120);
 });
 
-test('forward/back actions honor the OS offset and default to ten seconds', () => {
-  const f = fixture(); f.track(); f.load(); f.audio.currentTime = 50;
+test('only expose track changes for sequences and time skips for standalone tracks', () => {
+  const f = fixture();
+  assert.equal(f.actions.size, 0);
+  f.track(); f.load();
+  assert.ok(!f.actions.has('seekforward') && !f.actions.has('seekbackward'));
+  f.track(false); f.load(); f.audio.currentTime = 50;
+  assert.ok(!f.actions.has('nexttrack') && !f.actions.has('previoustrack'));
   f.actions.get('seekbackward')({ seekOffset: 15 }); assert.equal(f.audio.currentTime, 35);
   f.actions.get('seekforward')({}); assert.equal(f.audio.currentTime, 45);
   f.actions.get('seekforward')({ seekOffset: Infinity }); assert.equal(f.audio.currentTime, 45);
   f.actions.get('seekbackward')({ seekOffset: -5 }); assert.equal(f.audio.currentTime, 45);
+  f.actions.get('seekto')({ seekTime: 27 });
+  assert.equal(f.audio.currentTime, 27);
+  assert.equal(f.audio.paused, true);
+  f.track(); f.load();
+  assert.ok(!f.actions.has('seekforward') && !f.actions.has('seekbackward'));
   for (const name of ['play', 'pause', 'previoustrack', 'nexttrack', 'stop']) f.actions.get(name)({ action: name });
   assert.deepEqual(f.calls, ['play', 'pause', 'previoustrack', 'nexttrack', 'stop']);
 });
 
 test('clearing the player releases OS metadata and later audio events cannot resurrect it', () => {
   const f = fixture(); f.track(); f.load(); f.audio.paused = false; f.emit('playing');
+  const lateSeek = f.actions.get('seekto');
   f.bridge.clear();
+  assert.equal(f.actions.size, 0);
   f.bridge.updateMetadata({ title: 'Late response' });
   f.emit('loadedmetadata'); f.emit('timeupdate');
   assert.equal(f.session.playbackState, 'none');
   assert.equal(f.session.metadata, null);
   assert.equal(f.positions.at(-1), null);
-  f.actions.get('seekto')({ seekTime: 50 }); assert.equal(f.audio.currentTime, 0);
+  lateSeek({ seekTime: 50 }); assert.equal(f.audio.currentTime, 0);
 });
 
 test('unknown duration, unloaded resources and playback errors clear the system timeline', () => {
@@ -107,10 +119,11 @@ test('unknown duration, unloaded resources and playback errors clear the system 
 test('partial browser support and rejecting APIs never disable ordinary playback', () => {
   for (const options of [{ supported: false }, { metadata: false }, { position: false }, { reject: ['seekto', 'seekbackward'] }]) {
     const f = fixture(options);
-    assert.doesNotThrow(() => { f.track(); f.load(); f.emit('playing'); f.bridge.clear(); });
+    assert.doesNotThrow(() => { f.track(); f.load(); f.emit('playing'); });
     if (options.supported !== false) {
       f.actions.get('nexttrack')(); assert.deepEqual(f.calls, ['nexttrack']);
     }
+    assert.doesNotThrow(() => f.bridge.clear());
   }
   const f = fixture();
   f.session.setPositionState = () => { throw new Error('Rejected position'); };

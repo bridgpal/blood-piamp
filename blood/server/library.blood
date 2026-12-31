@@ -14,27 +14,33 @@ pub fn resolve(root: str, path: str) -> str needs { std.sys.Fs } fails { Denied,
     full
 }
 
+priv struct ListedName { name: str, key: str, folder: bool }
+
 pub fn browse(root: str, path: str) -> piamp.Library needs { std.sys.Fs } fails { Denied, std.sys.IoError } {
     let full = resolve(root, path)?
     if std.sys.Fs.stat(full)?.kind != .Dir { fail Denied { status: 400 } }
-    let entries: Vec<piamp.Entry> = []
+    let names: Vec<ListedName> = []
     for e in std.sys.Fs.list(full)? {
         if e.hidden || e.name.starts_with(".") { continue }
         let folder = e.kind == .Dir
         if path.is_empty() {
             if !folder || !piamp.collection(e.name) { continue }
         } else if !folder && (e.kind != .File || !piamp.is_audio(e.name)) { continue }
-        if entries.len() >= 50000 { fail Denied { status: 413 } }
+        if names.len() >= 50000 { fail Denied { status: 413 } }
+        names.push(ListedName { name: e.name.clone(), key: std.text.lower(e.name), folder: folder })
+    }
+    names.sort_by { a, b =>
+        if a.folder != b.folder { if a.folder { .Less } else { .Greater } }
+        else { piamp.natural_cmp_lowered(a.key, b.key) }
+    }
+    let entries: Vec<piamp.Entry> = []
+    for e in names {
         entries.push(piamp.Entry {
             name: e.name.clone()
             path: if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }
-            kind: if folder { "folder" } else { "track" }
-            extension: if folder { .None } else { .Some(piamp.extension(e.name)) }
+            kind: if e.folder { "folder" } else { "track" }
+            extension: if e.folder { .None } else { .Some(piamp.extension(e.name)) }
         })
-    }
-    entries.sort_by { a, b =>
-        if a.kind != b.kind { if a.kind == "folder" { .Less } else { .Greater } }
-        else { piamp.natural_cmp(a.name, b.name) }
     }
     let parts = path.split("/")
     piamp.Library {
@@ -51,17 +57,80 @@ pub fn audio_path(root: str, path: str) -> str needs { std.sys.Fs } fails { Deni
     full
 }
 
-pub fn cover_path(root: str, path: str) -> Option<str> needs { std.sys.Fs } fails { Denied, std.sys.IoError } {
-    let full = resolve(root, path)?
-    if std.sys.Fs.stat(full)?.kind != .Dir { fail Denied { status: 404 } }
-    let names = ["folder.jpg", "cover.jpg", "folder.jpeg", "cover.jpeg", "folder.png", "cover.png", "front.jpg"]
-    let listing = std.sys.Fs.list(full)?
-    for name in names {
-        for e in listing {
-            if e.kind == .File && std.text.lower(e.name) == name {
-                return .Some(if path.is_empty() { e.name.clone() } else { "$path/${e.name}" })
+pub struct CoverHint { directory: std.sys.Stat, relative: Option<str> }
+
+priv fn find_cover(full: str, album: bool) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Only the highest-priority name can bypass case-insensitive matching.
+    let first: Option<std.sys.Stat> = try std.sys.Fs.stat(std.path.join(full, "folder.jpg"))
+    if first is .Some(info) && info.kind == .File { return .Some("folder.jpg") }
+    let names: Vec<str> = ["folder.jpg", "cover.jpg", "folder.jpeg", "cover.jpeg", "folder.png", "cover.png", "front.jpg"]
+    if album {
+        for name in ["album.jpg", "album.jpeg", "album.png", "front.jpeg", "front.png",
+                     "folder.gif", "cover.gif", "album.gif", "front.gif",
+                     "folder.webp", "cover.webp", "album.webp", "front.webp"] {
+            names.push(name.clone())
+        }
+    }
+    let best = names.len()
+    let found: Option<str> = .None
+    let images: u64 = 0
+    for e in std.sys.Fs.list(full)? {
+        if e.kind != .File || e.hidden || e.name.starts_with(".") { continue }
+        let key = std.text.lower(e.name)
+        if !key.ends_with(".jpg") && !key.ends_with(".jpeg") && !key.ends_with(".png") &&
+           !key.ends_with(".gif") && !key.ends_with(".webp") { continue }
+        // An explicit cover always wins, even if it appears after multiple images.
+        if album && best == names.len() {
+            images += 1
+            found = if images == 1 { .Some(e.name.clone()) } else { .None }
+        }
+        for i in 0..best {
+            if key == names[i] {
+                if i == 0 { return .Some(e.name.clone()) }
+                best = i
+                found = .Some(e.name.clone())
+                break
             }
         }
     }
+    found
+}
+
+pub fn cover_path(root: str, path: str, hints: std.sync.Mutex<Map<str, CoverHint>>) -> Option<str> needs { std.sys.Fs } fails { Denied, std.sys.IoError } {
+    if folder_cover(root, path, hints)? is .Some(local) { return .Some(local.clone()) }
+    // Disc folders can share the album cover. Keep the two cache entries
+    // independent so new disc art and changes to parent art both take effect.
+    let parent = piamp.parent(path)
+    if std.text.lower(parent).starts_with("albums/") { return folder_cover(root, parent, hints)? }
     .None
+}
+
+priv fn folder_cover(root: str, path: str, hints: std.sync.Mutex<Map<str, CoverHint>>) -> Option<str> needs { std.sys.Fs } fails { Denied, std.sys.IoError } {
+    let full = resolve(root, path)?
+    let dir = std.sys.Fs.stat(full)?
+    if dir.kind != .Dir { fail Denied { status: 404 } }
+    // Cache names only. Validate the directory on every hit and let the HTTP
+    // file server enforce confinement and symlink policy when opening the file.
+    let cacheable = dir.modified.ns != 0 || dir.changed.ns != 0
+    if cacheable {
+        let hit: Option<Option<str>> = hints.with { mut map =>
+            if map.get_view(path) is .Some(hint) && hint.directory == dir { .Some(hint.relative.clone()) }
+            else { .None }
+        }
+        if hit is .Some(result) { return result }
+    }
+    let album = std.text.lower(path).starts_with("albums/")
+    let relative: Option<str> = if find_cover(full, album)? is .Some(name) {
+        .Some(if path.is_empty() { name.clone() } else { "$path/$name" })
+    } else { .None }
+    if cacheable {
+        hints.with { mut map =>
+            if map.len() >= 512 && !map.contains(path) {
+                let oldest = map.keys_view()[0].clone()
+                let _ = map.shift_remove(oldest)
+            }
+            map.insert(path.clone(), CoverHint { directory: dir, relative: relative.clone() })
+        }
+    }
+    relative
 }

@@ -46,6 +46,7 @@ pub layer Disk(root: str): http.WorkerHandler needs { std.sys.Fs } {
 
 pub layer Server(root: str, web: str): http.Exchange needs { std.sys.Fs } {
     let streams: std.sync.Mutex<Map<u64, Stream>> = std.sync.Mutex.new<Map<u64, Stream>>(Map.new())
+    let covers: std.sync.Mutex<Map<str, CoverHint>> = std.sync.Mutex.new<Map<str, CoverHint>>(Map.new())
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/health", 1)?
@@ -81,7 +82,7 @@ pub layer Server(root: str, web: str): http.Exchange needs { std.sys.Fs } {
                 let relative = path.clone()
                 if req.route_id == 3 { let _ = audio_path(root, path)? }
                 else {
-                    relative = cover_path(root, path)? ?? return .Reply(error(404, "No folder artwork.").with_header("Cache-Control", "private, max-age=60"))
+                    relative = cover_path(root, path, covers)? ?? return .Reply(error(404, "No folder artwork.").with_header("Cache-Control", "private, max-age=60"))
                     cache = "private, max-age=300"
                 }
                 base = root.clone()

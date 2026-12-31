@@ -12,6 +12,7 @@ pub struct Event {
     mobile: bool = false
     coarse: bool = false
     library: Option<piamp.Library> = .None
+    saved: Option<SavedView> = .None
     shuffle: bool = false
     repeat: bool = false
 }
@@ -34,6 +35,8 @@ pub struct Reply {
     play_token: u64 = 0
     token: u64 = 0
     playback: Option<piamp.Entry> = .None
+    playback_title: str = ""
+    can_step: bool = false
     control: str = ""
     shuffle: bool = false
     repeat: bool = false
@@ -41,6 +44,7 @@ pub struct Reply {
     reveal: bool = false
 }
 
+@derive(std.Json)
 pub struct SavedView { query: str, offset: u64 }
 
 pub struct State {
@@ -50,8 +54,11 @@ pub struct State {
     // Build the two display orders once per listing or search, never while scrolling.
     folders: Vec<u64> = []
     tracks: Vec<u64> = []
+    first_track: u64 = 0
+    album_titles: Vec<str> = []
     window: Option<ViewWindow> = .None
     playlist: Vec<piamp.Entry> = []
+    playlist_titles: Vec<str> = []
     index: i64 = -1
     single: bool = false
     visited: Set<u64> = Set.new()
@@ -120,6 +127,8 @@ priv fn select(mut s: State, index: u64, mut r: Reply) {
     if index >= s.playlist.len() { return }
     s.index = index.to_i64()
     r.playback = .Some(s.playlist[index].clone())
+    if index < s.playlist_titles.len() { r.playback_title = s.playlist_titles[index].clone() }
+    r.can_step = s.playlist.len() > 1
     r.control = "play"
     let _ = s.visited.insert(index)
     s.choice += 1
@@ -134,6 +143,7 @@ priv fn navigate(mut s: State, path: str, mut r: Reply) {
     s.library = .None
     s.navigation += 1
     restore(mut s)
+    s.album_titles.clear()
     s.tracks.clear()
     s.folders.clear()
     r.load = .Some(path.clone())
@@ -146,6 +156,7 @@ priv fn navigate(mut s: State, path: str, mut r: Reply) {
 priv fn begin_playback(mut s: State, move items: Vec<piamp.Entry>, index: u64, mut r: Reply, single: bool = false) {
     if index >= items.len() { return }
     s.playlist = move items
+    s.playlist_titles = s.album_titles.clone()
     s.single = single
     s.history.clear()
     s.visited.clear()
@@ -182,16 +193,33 @@ pub fn update(mut s: State, e: Event) -> Reply {
     s.height = std.num.clamp<u64>(e.height, 100, 10000)
     s.mobile = e.mobile
     s.coarse = e.coarse
-    if e.kind != "library" { s.offset = e.offset }
+    // While loading, the DOM contains only a placeholder at offset zero.
+    if e.kind != "library" && s.library.is_some() { s.offset = e.offset }
     match e.kind {
         "init" => {
             s.shuffle = e.shuffle
             s.repeat = e.repeat
             navigate(mut s, "", mut r)
         },
-        "navigate" => navigate(mut s, e.text, mut r),
+        "navigate" => {
+            navigate(mut s, e.text, mut r)
+            // Browser history can contain several different visits to one folder.
+            if r.load.is_some() && e.saved is .Some(saved) {
+                s.query = saved.query.clone()
+                s.offset = saved.offset
+                r.scroll = .Some(s.offset)
+            }
+        },
         "library" => {
             if e.token == s.navigation && e.library is .Some(lib) && lib.path == s.path {
+                // The server puts folders first. Preserve original track numbers across filters.
+                let list = lib.entries.view_of()
+                let first: u64 = 0
+                if album(s) {
+                    while first < list.len() && list[first].kind == "folder" { first += 1 }
+                    s.album_titles = album_titles(lib.path, list[first..list.len()])
+                }
+                s.first_track = first
                 s.library = .Some(lib.clone())
                 filter(mut s)
                 redraw = true
@@ -229,9 +257,11 @@ pub fn update(mut s: State, e: Event) -> Reply {
             }
         },
         "folder_play" => {
-            if e.token == s.choice && e.library is .Some(lib) {
+            // Cover Play arrives after the listing. Reuse the verified album
+            // and its titles instead of decoding the same directory twice.
+            if e.token == s.choice && e.text == s.path && s.library.is_some() {
                 let items: Vec<piamp.Entry> = []
-                for entry in lib.entries { if entry.kind == "track" { items.push(entry.clone()) } }
+                for entry in entries(s) { if entry.kind == "track" { items.push(entry.clone()) } }
                 if items.is_empty() { r.notice = "No audio files directly in this folder." }
                 else { begin_playback(mut s, move items, 0, mut r) }
             }

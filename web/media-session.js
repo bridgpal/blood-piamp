@@ -32,14 +32,16 @@ function createMediaSession(audio, handlers) {
     if (!hasTrack || typeof MediaMetadata !== "function") return;
     try { session.metadata = new MediaMetadata(metadata); } catch { /* Keep audio usable if metadata is rejected. */ }
   }
-  function setTrack(metadata) {
+  function setTrack(metadata, canStep = true) {
     hasTrack = true; metadataReady = false; waiting = false;
     // Drop the previous song's timeline before the next resource has loaded.
     try { session.metadata = null; session.playbackState = "paused"; } catch { /* Optional browser support. */ }
     updateMetadata(metadata); position();
+    configureActions(canStep);
   }
   function clear() {
     hasTrack = false; metadataReady = false; waiting = false;
+    configureActions();
     try { session.metadata = null; } catch { /* Optional browser support. */ }
     sync();
   }
@@ -56,16 +58,25 @@ function createMediaSession(audio, handlers) {
     const offset = details?.seekOffset ?? 10;
     if (Number.isFinite(offset) && offset > 0) seek(audio.currentTime + direction * offset);
   }
-  const actions = {
-    ...handlers,
-    seekto: (details) => seek(details?.seekTime, details?.fastSeek),
-    seekbackward: (details) => skip(-1, details),
-    seekforward: (details) => skip(1, details),
-  };
-  for (const [action, handler] of Object.entries(actions)) {
-    try { session.setActionHandler(action, handler); } catch { /* Unsupported actions are independent. */ }
+  function bind(action, handler) {
+    try { session.setActionHandler(action, hasTrack ? handler : null); } catch { /* Unsupported actions are independent. */ }
   }
-  audio.addEventListener("loadedmetadata", () => { metadataReady = true; sync(); });
+  // Some lock screens share the same two buttons for track changes and time skips.
+  // Keep absolute scrubbing in both modes. Only offer skips for a lone track.
+  function configureActions(canStep = false) {
+    for (const name of ["play", "pause", "stop"]) bind(name, handlers[name]);
+    bind("seekto", null);
+    bind("seekbackward", !canStep ? details => skip(-1, details) : null);
+    bind("seekforward", !canStep ? details => skip(1, details) : null);
+    bind("previoustrack", canStep ? handlers.previoustrack : null);
+    bind("nexttrack", canStep ? handlers.nexttrack : null);
+  }
+  audio.addEventListener("loadedmetadata", () => {
+    // WebKit can omit seeking from its command list until the resource has a timeline.
+    metadataReady = hasTrack;
+    sync();
+    if (hasTrack) bind("seekto", details => seek(details?.seekTime, details?.fastSeek));
+  });
   audio.addEventListener("emptied", () => { metadataReady = false; waiting = false; sync(); });
   audio.addEventListener("waiting", () => { waiting = true; sync(); });
   for (const event of ["play", "playing", "pause", "ended", "error"]) {

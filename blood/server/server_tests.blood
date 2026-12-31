@@ -24,6 +24,20 @@ test "read-only library hides other collections, sidecars, links and sorts filen
     }
 }
 
+test "browsing keeps folders first and preserves spelling after case-insensitive natural sorting" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music/Albums/Z")?
+        for name in ["Song 10.mp3", "song 02.MP3", "Song 1.mp3"] {
+            std.sys.Fs.write("/music/Albums/$name", std.bytes.of_str("test"))?
+        }
+        let album = browse("/music", "Albums")?
+        assert album.entries[0].name == "Z"
+        assert album.entries[1].name == "Song 1.mp3"
+        assert album.entries[2].path == "Albums/song 02.MP3"
+        assert album.entries[3].name == "Song 10.mp3"
+    }
+}
+
 test "Blood HTTP routes preserve byte ranges, HEAD, missing art caching and collection confinement" {
     provide { std.sys.MemFs } {
         fixture()?
@@ -48,6 +62,87 @@ test "Blood HTTP routes preserve byte ranges, HEAD, missing art caching and coll
             assert http.call_exchange(http.TestReq.get("/api/cover?path=Other")).header("Cache-Control") == .Some("no-store")
             assert http.call_exchange(http.TestReq.get("/package.lock")).status == 404
             assert http.call_exchange(http.TestReq.new(.Post, "/api/audio?path=Singles%2F2%20song.mp3")).status == 405
+        }
+    }
+}
+
+test "cover lookup keeps case-insensitive priority, ignores links and serves current bytes" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        std.sys.Fs.write("/music/Albums/cover.jpg", std.bytes.of_str("secondary"))?
+        std.sys.Fs.write("/music/Albums/FOLDER.JPG", std.bytes.of_str("first"))?
+        std.sys.Fs.symlink("/music/Other/private.mp3", "/music/Singles/folder.jpg")?
+        std.sys.Fs.write("/music/Singles/FrOnT.JpG", std.bytes.of_str("front"))?
+        std.sys.Fs.write("/music/Albums/Artist - Album/folder.jpg", std.bytes.of_str("exact"))?
+        provide { Server("/music", "/web") } {
+            assert http.call_exchange(http.TestReq.get("/api/cover?path=Albums")).body.view_of() == b"first"
+            assert http.call_exchange(http.TestReq.get("/api/cover?path=Singles")).body.view_of() == b"front"
+            assert http.call_exchange(http.TestReq.get("/api/cover?path=Albums%2FArtist%20-%20Album")).body.view_of() == b"exact"
+            std.sys.Fs.write("/music/Albums/FOLDER.JPG", std.bytes.of_str("replacement"))?
+            assert http.call_exchange(http.TestReq.get("/api/cover?path=Albums")).body.view_of() == b"replacement"
+            assert http.call_exchange(http.TestReq.get("/api/cover?path=Albums%2F..%2FOther")).status == 403
+        }
+    }
+}
+
+test "new covers supersede cached misses and lower priority images" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        provide { Server("/music", "/web") } {
+            let url = "/api/cover?path=Albums"
+            assert http.call_exchange(http.TestReq.get(url)).status == 404
+            std.sys.Fs.write("/music/Albums/cover.png", std.bytes.of_str("png"))?
+            assert http.call_exchange(http.TestReq.get(url)).body.view_of() == b"png"
+            std.sys.Fs.write("/music/Albums/folder.jpg", std.bytes.of_str("jpg"))?
+            assert http.call_exchange(http.TestReq.get(url)).body.view_of() == b"jpg"
+        }
+    }
+}
+
+test "album cover names outrank a single visible image and ambiguous images are ignored" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        let album = "/music/Albums/Artist - Album"
+        let url = "/api/cover?path=Albums%2FArtist%20-%20Album"
+        std.sys.Fs.write("$album/._folder.jpg", std.bytes.of_str("sidecar"))?
+        std.sys.Fs.write("$album/.hidden.png", std.bytes.of_str("hidden"))?
+        std.sys.Fs.symlink("/music/Other/private.mp3", "$album/cover.jpg")?
+        std.sys.Fs.write("$album/unknown.svg", std.bytes.of_str("unsupported"))?
+        std.sys.Fs.write("$album/Art & 1.JPG", std.bytes.of_str("only"))?
+        provide { Server("/music", "/web") } {
+            assert http.call_exchange(http.TestReq.get(url)).body.view_of() == b"only"
+            std.sys.Fs.write("$album/other.webp", std.bytes.of_str("second"))?
+            assert http.call_exchange(http.TestReq.get(url)).status == 404
+            std.sys.Fs.write("$album/FoLdEr.GiF", std.bytes.of_str("gif"))?
+            let gif = http.call_exchange(http.TestReq.get(url))
+            assert gif.body.view_of() == b"gif"
+            assert gif.header("Content-Type") == .Some("image/gif")
+            std.sys.Fs.write("$album/Album.JPG", std.bytes.of_str("album"))?
+            assert http.call_exchange(http.TestReq.get(url)).body.view_of() == b"album"
+            std.sys.Fs.write("$album/cover.png", std.bytes.of_str("original priority"))?
+            assert http.call_exchange(http.TestReq.get(url)).body.view_of() == b"original priority"
+        }
+    }
+}
+
+test "disc covers inherit only from their album and prefer local artwork" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        let album = "/music/Albums/Artist - Album"
+        let disc = "/api/cover?path=Albums%2FArtist%20-%20Album%2FCD1"
+        std.sys.Fs.make_dir_all("$album/CD1")?
+        std.sys.Fs.write("/music/Albums/folder.jpg", std.bytes.of_str("collection"))?
+        std.sys.Fs.symlink("/music/Other", "$album/CD2")?
+        provide { Server("/music", "/web") } {
+            assert http.call_exchange(http.TestReq.get("/api/cover?path=Albums%2FArtist%20-%20Album")).status == 404
+            assert http.call_exchange(http.TestReq.get(disc)).status == 404
+            std.sys.Fs.write("$album/custom.jpg", std.bytes.of_str("parent"))?
+            assert http.call_exchange(http.TestReq.get(disc)).body.view_of() == b"parent"
+            std.sys.Fs.write("$album/album.jpeg", std.bytes.of_str("updated parent"))?
+            assert http.call_exchange(http.TestReq.get(disc)).body.view_of() == b"updated parent"
+            std.sys.Fs.write("$album/CD1/disc.png", std.bytes.of_str("local"))?
+            assert http.call_exchange(http.TestReq.get(disc)).body.view_of() == b"local"
+            assert http.call_exchange(http.TestReq.get("/api/cover?path=Albums%2FArtist%20-%20Album%2FCD2")).status == 403
         }
     }
 }
